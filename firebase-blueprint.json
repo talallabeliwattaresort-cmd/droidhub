@@ -1,0 +1,319 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized DroidHub administrator profile with RBAC role.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "reviewer"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "createdAt"]
+    },
+    "PlatformSettings": {
+      "title": "PlatformSettings",
+      "description": "Google Drive storage root folder mapping and platform configuration.",
+      "type": "object",
+      "properties": {
+        "rootFolderId": { "type": "string", "maxLength": 128 },
+        "rootFolderName": { "type": "string", "maxLength": 120 },
+        "originalAabFolderId": { "type": "string", "maxLength": 128 },
+        "generatedApkFolderId": { "type": "string", "maxLength": 128 },
+        "connectedEmail": { "type": "string", "maxLength": 254 },
+        "updatedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["rootFolderId", "rootFolderName", "originalAabFolderId", "generatedApkFolderId", "connectedEmail", "updatedByUid", "updatedAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Marketplace application category.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-z0-9\\-]+$" },
+        "description": { "type": "string", "maxLength": 240 },
+        "sortOrder": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "description", "sortOrder", "createdAt"]
+    },
+    "Application": {
+      "title": "Application",
+      "description": "Android application listed on DroidHub marketplace.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 120, "pattern": "^[a-z0-9\\-]+$" },
+        "packageName": { "type": "string", "minLength": 3, "maxLength": 180, "pattern": "^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$" },
+        "developer": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "categoryId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "categoryName": { "type": "string", "maxLength": 64 },
+        "shortDescription": { "type": "string", "maxLength": 220 },
+        "description": { "type": "string", "maxLength": 6000 },
+        "iconUrl": { "type": "string", "maxLength": 1000 },
+        "screenshots": { "type": "array", "description": "Up to 8 screenshot URLs" },
+        "published": { "type": "boolean" },
+        "latestVersionId": { "type": "string", "maxLength": 128 },
+        "latestVersionName": { "type": "string", "maxLength": 64 },
+        "latestVersionCode": { "type": "number" },
+        "latestFileSize": { "type": "number" },
+        "minSdkVersion": { "type": "number" },
+        "targetSdkVersion": { "type": "number" },
+        "supportedAbis": { "type": "array", "description": "Up to 6 ABIs" },
+        "supportedDensities": { "type": "array", "description": "Up to 10 densities" },
+        "supportedLanguages": { "type": "array", "description": "Up to 40 language codes" },
+        "permissions": { "type": "array", "description": "Up to 50 Android permissions" },
+        "requiredFeatures": { "type": "array", "description": "Up to 30 hardware features" },
+        "downloadCount": { "type": "number" },
+        "signingSummary": { "type": "string", "maxLength": 240 },
+        "createdByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name", "slug", "packageName", "developer", "categoryId", "categoryName",
+        "shortDescription", "description", "iconUrl", "screenshots", "published",
+        "latestVersionId", "latestVersionName", "latestVersionCode", "latestFileSize",
+        "minSdkVersion", "targetSdkVersion", "supportedAbis", "supportedDensities",
+        "supportedLanguages", "permissions", "requiredFeatures", "downloadCount",
+        "signingSummary", "createdByUid", "createdAt", "updatedAt"
+      ]
+    },
+    "ApplicationVersion": {
+      "title": "ApplicationVersion",
+      "description": "Specific AAB release version under an application.",
+      "type": "object",
+      "properties": {
+        "appId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "versionName": { "type": "string", "maxLength": 64 },
+        "versionCode": { "type": "number" },
+        "minSdkVersion": { "type": "number" },
+        "targetSdkVersion": { "type": "number" },
+        "packageName": { "type": "string", "maxLength": 180 },
+        "applicationLabel": { "type": "string", "maxLength": 120 },
+        "releaseNotes": { "type": "string", "maxLength": 3000 },
+        "status": { "type": "string", "enum": ["processing", "ready", "published", "archived", "failed"] },
+        "originalAabDriveFileId": { "type": "string", "maxLength": 128 },
+        "originalAabDrivePath": { "type": "string", "maxLength": 300 },
+        "originalAabSha256": { "type": "string", "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "originalAabSize": { "type": "number" },
+        "supportedAbis": { "type": "array" },
+        "nativeLibraries": { "type": "array" },
+        "screenDensities": { "type": "array" },
+        "languages": { "type": "array" },
+        "permissions": { "type": "array" },
+        "requiredFeatures": { "type": "array" },
+        "dynamicFeatureModules": { "type": "array" },
+        "signingSummary": { "type": "string", "maxLength": 300 },
+        "createdByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "appId", "versionName", "versionCode", "minSdkVersion", "targetSdkVersion",
+        "packageName", "applicationLabel", "releaseNotes", "status",
+        "originalAabDriveFileId", "originalAabDrivePath", "originalAabSha256",
+        "originalAabSize", "supportedAbis", "nativeLibraries", "screenDensities",
+        "languages", "permissions", "requiredFeatures", "dynamicFeatureModules",
+        "signingSummary", "createdByUid", "createdAt", "updatedAt"
+      ]
+    },
+    "ApkArtifact": {
+      "title": "ApkArtifact",
+      "description": "Generated APK or split APKS package stored in Google Drive.",
+      "type": "object",
+      "properties": {
+        "appId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "versionId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "versionName": { "type": "string", "maxLength": 64 },
+        "versionCode": { "type": "number" },
+        "artifactType": { "type": "string", "enum": ["universal_apk", "abi_apks", "split_apk"] },
+        "abi": { "type": "string", "enum": ["universal", "arm64-v8a", "armeabi-v7a", "x86_64", "x86"] },
+        "densities": { "type": "array" },
+        "languages": { "type": "array" },
+        "minSdkVersion": { "type": "number" },
+        "targetSdkVersion": { "type": "number" },
+        "fileName": { "type": "string", "maxLength": 180 },
+        "fileSize": { "type": "number" },
+        "sha256": { "type": "string", "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "driveFileId": { "type": "string", "maxLength": 128 },
+        "drivePath": { "type": "string", "maxLength": 300 },
+        "localCacheKey": { "type": "string", "maxLength": 128 },
+        "splits": { "type": "array" },
+        "signatureStatus": { "type": "string", "maxLength": 180 },
+        "createdByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "appId", "versionId", "versionName", "versionCode", "artifactType", "abi",
+        "densities", "languages", "minSdkVersion", "targetSdkVersion", "fileName",
+        "fileSize", "sha256", "driveFileId", "drivePath", "localCacheKey", "splits",
+        "signatureStatus", "createdByUid", "createdAt"
+      ]
+    },
+    "AabUploadJob": {
+      "title": "AabUploadJob",
+      "description": "Admin AAB upload and processing pipeline record.",
+      "type": "object",
+      "properties": {
+        "appId": { "type": "string", "maxLength": 128 },
+        "appName": { "type": "string", "maxLength": 120 },
+        "fileName": { "type": "string", "maxLength": 180 },
+        "fileSize": { "type": "number" },
+        "sha256": { "type": "string", "maxLength": 64 },
+        "packageName": { "type": "string", "maxLength": 180 },
+        "versionName": { "type": "string", "maxLength": 64 },
+        "versionCode": { "type": "number" },
+        "status": { "type": "string", "enum": ["validating", "uploading_aab", "analyzing", "generating_apks", "uploading_apks", "completed", "failed"] },
+        "driveFileId": { "type": "string", "maxLength": 128 },
+        "artifactsGenerated": { "type": "number" },
+        "errorMessage": { "type": "string", "maxLength": 500 },
+        "createdByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "appId", "appName", "fileName", "fileSize", "sha256", "packageName",
+        "versionName", "versionCode", "status", "driveFileId", "artifactsGenerated",
+        "errorMessage", "createdByUid", "createdAt", "updatedAt"
+      ]
+    },
+    "GoogleDriveFileRecord": {
+      "title": "GoogleDriveFileRecord",
+      "description": "Tracked file reference stored in Google Drive for integrity monitoring.",
+      "type": "object",
+      "properties": {
+        "driveFileId": { "type": "string", "maxLength": 128 },
+        "fileName": { "type": "string", "maxLength": 180 },
+        "drivePath": { "type": "string", "maxLength": 300 },
+        "fileRole": { "type": "string", "enum": ["original_aab", "generated_apk", "icon", "screenshot"] },
+        "appId": { "type": "string", "maxLength": 128 },
+        "appName": { "type": "string", "maxLength": 120 },
+        "versionName": { "type": "string", "maxLength": 64 },
+        "fileSize": { "type": "number" },
+        "sha256": { "type": "string", "maxLength": 64 },
+        "syncStatus": { "type": "string", "enum": ["synced", "missing", "deleted", "failed"] },
+        "lastVerifiedAt": { "type": "string", "format": "date-time" },
+        "createdByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "driveFileId", "fileName", "drivePath", "fileRole", "appId", "appName",
+        "versionName", "fileSize", "sha256", "syncStatus", "lastVerifiedAt",
+        "createdByUid", "createdAt"
+      ]
+    },
+    "DeviceProfile": {
+      "title": "DeviceProfile",
+      "description": "User saved Android device specification for compatibility checks.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deviceName": { "type": "string", "maxLength": 120 },
+        "androidVersion": { "type": "string", "maxLength": 32 },
+        "apiLevel": { "type": "number" },
+        "manufacturer": { "type": "string", "maxLength": 80 },
+        "model": { "type": "string", "maxLength": 80 },
+        "abi": { "type": "string", "enum": ["arm64-v8a", "armeabi-v7a", "x86_64", "x86", "unknown"] },
+        "screenDensity": { "type": "string", "maxLength": 32 },
+        "screenResolution": { "type": "string", "maxLength": 32 },
+        "source": { "type": "string", "enum": ["detected", "manual", "bundletool_spec"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "deviceName", "androidVersion", "apiLevel", "manufacturer",
+        "model", "abi", "screenDensity", "screenResolution", "source",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "DownloadLog": {
+      "title": "DownloadLog",
+      "description": "Download event record for analytics and integrity tracking.",
+      "type": "object",
+      "properties": {
+        "appId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "appName": { "type": "string", "maxLength": 120 },
+        "versionName": { "type": "string", "maxLength": 64 },
+        "artifactName": { "type": "string", "maxLength": 180 },
+        "abi": { "type": "string", "maxLength": 32 },
+        "deviceModel": { "type": "string", "maxLength": 100 },
+        "androidVersion": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["started", "completed", "failed"] },
+        "sha256": { "type": "string", "maxLength": 64 },
+        "fileSize": { "type": "number" },
+        "createdByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "appId", "appName", "versionName", "artifactName", "abi", "deviceModel",
+        "androidVersion", "status", "sha256", "fileSize", "createdByUid", "createdAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable administrator security audit trail entry.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorEmail": { "type": "string", "maxLength": 254 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetType": { "type": "string", "maxLength": 64 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "actorEmail", "action", "targetType", "targetId", "summary", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Authorized administrator registry (PII-isolated)."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/PlatformSettings" },
+      "description": "Google Drive storage root and platform settings (admin-only)."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Publicly readable application categories managed by admins."
+    },
+    "/applications/{appId}": {
+      "schema": { "$ref": "#/entities/Application" },
+      "description": "Android applications listed in DroidHub marketplace."
+    },
+    "/applications/{appId}/versions/{versionId}": {
+      "schema": { "$ref": "#/entities/ApplicationVersion" },
+      "description": "Application release versions derived from AAB uploads."
+    },
+    "/applications/{appId}/artifacts/{artifactId}": {
+      "schema": { "$ref": "#/entities/ApkArtifact" },
+      "description": "Generated APK/APKS artifacts linked to Google Drive file IDs."
+    },
+    "/aab_uploads/{uploadId}": {
+      "schema": { "$ref": "#/entities/AabUploadJob" },
+      "description": "Administrator AAB upload and processing jobs."
+    },
+    "/google_drive_files/{fileDocId}": {
+      "schema": { "$ref": "#/entities/GoogleDriveFileRecord" },
+      "description": "Registry of Google Drive file IDs and integrity sync status."
+    },
+    "/device_profiles/{profileId}": {
+      "schema": { "$ref": "#/entities/DeviceProfile" },
+      "description": "User saved Android device profiles for compatibility evaluation."
+    },
+    "/download_logs/{logId}": {
+      "schema": { "$ref": "#/entities/DownloadLog" },
+      "description": "Authenticated download telemetry and integrity logs."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable admin security audit trail."
+    }
+  }
+}

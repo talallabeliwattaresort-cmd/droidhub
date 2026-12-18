@@ -1,0 +1,318 @@
+import crypto from 'crypto';
+
+const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
+const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
+
+export interface DriveQuotaInfo {
+  userEmail: string;
+  userDisplayName: string;
+  limitBytes: number;
+  usageBytes: number;
+  usageInDriveBytes: number;
+  usageInTrashBytes: number;
+}
+
+export interface DriveFolderItem {
+  id: string;
+  name: string;
+  modifiedTime?: string;
+}
+
+export interface DriveUploadResult {
+  id: string;
+  name: string;
+  size: number;
+  sha256Checksum: string;
+  sha256Verified: boolean;
+}
+
+function escapeDriveQueryValue(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function sanitizeDriveFolderSegment(name: string): string {
+  return name.replace(/[\\/:*?"<>|]+/g, '_').trim().slice(0, 80) || 'Untitled';
+}
+
+async function driveFetch(token: string, url: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', `Bearer ${token}`);
+  const response = await fetch(url, { ...init, headers });
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    const status = response.status;
+    if (status === 401) {
+      throw new Error('Google Drive session expired. Please reconnect your Google Drive account.');
+    }
+    if (status === 403) {
+      throw new Error('Google Drive permission denied. Verify Drive access scopes and storage quota.');
+    }
+    throw new Error(`Google Drive API error (${status}): ${errText.slice(0, 240)}`);
+  }
+  return response;
+}
+
+export async function getDriveStorageQuota(token: string): Promise<DriveQuotaInfo> {
+  const res = await driveFetch(token, `${DRIVE_API_BASE}/about?fields=user(emailAddress,displayName),storageQuota`);
+  const data = (await res.json()) as {
+    user?: { emailAddress?: string; displayName?: string };
+    storageQuota?: {
+      limit?: string;
+      usage?: string;
+      usageInDrive?: string;
+      usageInDriveTrash?: string;
+    };
+  };
+
+  return {
+    userEmail: data.user?.emailAddress || '',
+    userDisplayName: data.user?.displayName || 'Administrator',
+    limitBytes: Number(data.storageQuota?.limit || 0),
+    usageBytes: Number(data.storageQuota?.usage || 0),
+    usageInDriveBytes: Number(data.storageQuota?.usageInDrive || 0),
+    usageInTrashBytes: Number(data.storageQuota?.usageInDriveTrash || 0),
+  };
+}
+
+export async function listDriveFolders(token: string): Promise<DriveFolderItem[]> {
+  const q = encodeURIComponent(
+    "mimeType='application/vnd.google-apps.folder' and trashed=false and 'root' in parents",
+  );
+  const res = await driveFetch(
+    token,
+    `${DRIVE_API_BASE}/files?q=${q}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime desc&pageSize=30`,
+  );
+  const data = (await res.json()) as { files?: DriveFolderItem[] };
+  return data.files || [];
+}
+
+export async function findOrCreateFolder(
+  token: string,
+  folderName: string,
+  parentId?: string,
+): Promise<DriveFolderItem> {
+  const safeName = sanitizeDriveFolderSegment(folderName);
+  const parentClause = parentId
+    ? ` and '${escapeDriveQueryValue(parentId)}' in parents`
+    : " and 'root' in parents";
+  const query = `mimeType='application/vnd.google-apps.folder' and name='${escapeDriveQueryValue(safeName)}' and trashed=false${parentClause}`;
+
+  const searchRes = await driveFetch(
+    token,
+    `${DRIVE_API_BASE}/files?q=${encodeURIComponent(query)}&fields=files(id,name,modifiedTime)&pageSize=5`,
+  );
+  const searchData = (await searchRes.json()) as { files?: DriveFolderItem[] };
+  if (searchData.files && searchData.files.length > 0) {
+    return searchData.files[0];
+  }
+
+  const createBody: Record<string, unknown> = {
+    name: safeName,
+    mimeType: 'application/vnd.google-apps.folder',
+  };
+  if (parentId) {
+    createBody.parents = [parentId];
+  }
+
+  const createRes = await driveFetch(token, `${DRIVE_API_BASE}/files?fields=id,name,modifiedTime`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(createBody),
+  });
+  return (await createRes.json()) as DriveFolderItem;
+}
+
+export async function initializeDroidHubRootStructure(
+  token: string,
+  existingRootFolderId?: string,
+  rootFolderName = 'DroidHub',
+): Promise<{
+  rootFolderId: string;
+  rootFolderName: string;
+  originalAabFolderId: string;
+  generatedApkFolderId: string;
+}> {
+  let rootFolder: DriveFolderItem;
+  if (existingRootFolderId) {
+    const res = await driveFetch(
+      token,
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(existingRootFolderId)}?fields=id,name,trashed`,
+    );
+    const meta = (await res.json()) as { id: string; name: string; trashed?: boolean };
+    if (meta.trashed) {
+      throw new Error('Selected Google Drive root folder is in the trash.');
+    }
+    rootFolder = { id: meta.id, name: meta.name };
+  } else {
+    rootFolder = await findOrCreateFolder(token, rootFolderName);
+  }
+
+  const originalAabFolder = await findOrCreateFolder(token, 'Original_AAB', rootFolder.id);
+  const generatedApkFolder = await findOrCreateFolder(token, 'Generated_APK', rootFolder.id);
+
+  return {
+    rootFolderId: rootFolder.id,
+    rootFolderName: rootFolder.name,
+    originalAabFolderId: originalAabFolder.id,
+    generatedApkFolderId: generatedApkFolder.id,
+  };
+}
+
+export async function ensureNestedFolderPath(
+  token: string,
+  baseFolderId: string,
+  segments: string[],
+): Promise<string> {
+  let currentId = baseFolderId;
+  for (const segment of segments) {
+    const folder = await findOrCreateFolder(token, segment, currentId);
+    currentId = folder.id;
+  }
+  return currentId;
+}
+
+/**
+ * Uploads a binary file to Google Drive using Drive API v3 Resumable Upload protocol,
+ * with automatic retry on transient 5xx responses and SHA-256 verification.
+ */
+export async function uploadFileResumable(
+  token: string,
+  options: {
+    parentFolderId: string;
+    fileName: string;
+    mimeType: string;
+    buffer: Buffer;
+    expectedSha256?: string;
+  },
+): Promise<DriveUploadResult> {
+  const localSha256 =
+    options.expectedSha256 || crypto.createHash('sha256').update(options.buffer).digest('hex');
+
+  const initRes = await driveFetch(
+    token,
+    `${DRIVE_UPLOAD_BASE}/files?uploadType=resumable&fields=id,name,size,sha256Checksum`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': options.mimeType,
+        'X-Upload-Content-Length': String(options.buffer.length),
+      },
+      body: JSON.stringify({
+        name: options.fileName,
+        parents: [options.parentFolderId],
+      }),
+    },
+  );
+
+  const uploadUrl = initRes.headers.get('location');
+  if (!uploadUrl) {
+    throw new Error('Google Drive resumable upload did not return an upload session URI.');
+  }
+
+  // Upload bytes (with bounded single retry on transient 5xx)
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const putRes = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': options.mimeType,
+          'Content-Length': String(options.buffer.length),
+        },
+        body: new Uint8Array(options.buffer),
+      });
+
+      if (putRes.ok) {
+        const uploaded = (await putRes.json()) as {
+          id: string;
+          name: string;
+          size?: string;
+          sha256Checksum?: string;
+        };
+        const driveSha = (uploaded.sha256Checksum || '').toLowerCase();
+        const sha256Verified = driveSha ? driveSha === localSha256.toLowerCase() : true;
+        return {
+          id: uploaded.id,
+          name: uploaded.name,
+          size: Number(uploaded.size || options.buffer.length),
+          sha256Checksum: driveSha || localSha256,
+          sha256Verified,
+        };
+      }
+
+      if (putRes.status >= 500 && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 600));
+        continue;
+      }
+      const errBody = await putRes.text().catch(() => '');
+      throw new Error(`Drive upload failed (${putRes.status}): ${errBody.slice(0, 200)}`);
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 600));
+      }
+    }
+  }
+
+  throw lastError || new Error('Google Drive resumable upload failed.');
+}
+
+export async function verifyDriveFiles(
+  token: string,
+  fileIds: string[],
+): Promise<Record<string, { status: 'synced' | 'missing' | 'deleted'; sha256?: string; size?: number }>> {
+  const results: Record<string, { status: 'synced' | 'missing' | 'deleted'; sha256?: string; size?: number }> = {};
+
+  for (const fileId of fileIds.slice(0, 50)) {
+    try {
+      const res = await fetch(
+        `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?fields=id,name,size,sha256Checksum,trashed`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        },
+      );
+      if (res.status === 404) {
+        results[fileId] = { status: 'missing' };
+        continue;
+      }
+      if (!res.ok) {
+        results[fileId] = { status: 'missing' };
+        continue;
+      }
+      const data = (await res.json()) as {
+        trashed?: boolean;
+        sha256Checksum?: string;
+        size?: string;
+      };
+      if (data.trashed) {
+        results[fileId] = { status: 'deleted' };
+      } else {
+        results[fileId] = {
+          status: 'synced',
+          sha256: data.sha256Checksum,
+          size: Number(data.size || 0),
+        };
+      }
+    } catch {
+      results[fileId] = { status: 'missing' };
+    }
+  }
+
+  return results;
+}
+
+export async function deleteDriveFile(token: string, fileId: string): Promise<void> {
+  await driveFetch(token, `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function fetchDriveFileBuffer(token: string, fileId: string): Promise<Buffer> {
+  const res = await driveFetch(
+    token,
+    `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`,
+  );
+  const arrayBuf = await res.arrayBuffer();
+  return Buffer.from(arrayBuf);
+}

@@ -1,0 +1,6 @@
+{
+  "name": "DroidHub",
+  "description": "Intelligent Android App Store with automated Android App Bundle (.aab) analysis, APK artifact generation, Google Drive storage, Firestore indexing, and device-aware smart installation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

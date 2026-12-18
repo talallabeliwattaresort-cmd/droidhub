@@ -1,0 +1,588 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny all unspecified paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Primitive Helpers (Zero DB reads)
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isBoundedStringList(val, maxItems) {
+      return val is list && val.size() <= maxItems && (val.size() == 0 || val[0] is string);
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email is string
+        && request.auth.token.email == 'talallabeliwattaresort@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin()
+        || (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints (Schema & Type Enforcement)
+    // -------------------------------------------------------------------------
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt'])
+        && isValidId(data.uid)
+        && isBoundedString(data.email, 3, 254)
+        && isBoundedString(data.displayName, 1, 120)
+        && data.role in ['super_admin', 'admin', 'reviewer']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPlatformSettings(data) {
+      return data.keys().hasAll([
+          'rootFolderId', 'rootFolderName', 'originalAabFolderId',
+          'generatedApkFolderId', 'connectedEmail', 'updatedByUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'rootFolderId', 'rootFolderName', 'originalAabFolderId',
+          'generatedApkFolderId', 'connectedEmail', 'updatedByUid', 'updatedAt'
+        ])
+        && isBoundedString(data.rootFolderId, 1, 128)
+        && isBoundedString(data.rootFolderName, 1, 120)
+        && isBoundedString(data.originalAabFolderId, 1, 128)
+        && isBoundedString(data.generatedApkFolderId, 1, 128)
+        && isBoundedString(data.connectedEmail, 3, 254)
+        && isValidId(data.updatedByUid)
+        && data.updatedByUid == request.auth.uid
+        && data.updatedAt == request.time;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['name', 'slug', 'description', 'sortOrder', 'createdAt'])
+        && data.keys().hasOnly(['name', 'slug', 'description', 'sortOrder', 'createdAt'])
+        && isBoundedString(data.name, 2, 64)
+        && isBoundedString(data.slug, 2, 64)
+        && data.slug.matches('^[a-z0-9\\-]+$')
+        && isBoundedString(data.description, 0, 240)
+        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 999
+        && data.createdAt is timestamp;
+    }
+
+    function isValidApplication(data) {
+      return data.keys().hasAll([
+          'name', 'slug', 'packageName', 'developer', 'categoryId', 'categoryName',
+          'shortDescription', 'description', 'iconUrl', 'screenshots', 'published',
+          'latestVersionId', 'latestVersionName', 'latestVersionCode', 'latestFileSize',
+          'minSdkVersion', 'targetSdkVersion', 'supportedAbis', 'supportedDensities',
+          'supportedLanguages', 'permissions', 'requiredFeatures', 'downloadCount',
+          'signingSummary', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'slug', 'packageName', 'developer', 'categoryId', 'categoryName',
+          'shortDescription', 'description', 'iconUrl', 'screenshots', 'published',
+          'latestVersionId', 'latestVersionName', 'latestVersionCode', 'latestFileSize',
+          'minSdkVersion', 'targetSdkVersion', 'supportedAbis', 'supportedDensities',
+          'supportedLanguages', 'permissions', 'requiredFeatures', 'downloadCount',
+          'signingSummary', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && isBoundedString(data.name, 1, 120)
+        && isBoundedString(data.slug, 1, 120)
+        && data.slug.matches('^[a-z0-9\\-]+$')
+        && isBoundedString(data.packageName, 3, 180)
+        && data.packageName.matches('^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$')
+        && isBoundedString(data.developer, 1, 120)
+        && isValidId(data.categoryId)
+        && isBoundedString(data.categoryName, 1, 64)
+        && isBoundedString(data.shortDescription, 0, 220)
+        && isBoundedString(data.description, 0, 6000)
+        && isBoundedString(data.iconUrl, 0, 1000)
+        && isBoundedStringList(data.screenshots, 8)
+        && data.published is bool
+        && isBoundedString(data.latestVersionId, 0, 128)
+        && isBoundedString(data.latestVersionName, 0, 64)
+        && data.latestVersionCode is number && data.latestVersionCode >= 0
+        && data.latestFileSize is number && data.latestFileSize >= 0
+        && data.minSdkVersion is number && data.minSdkVersion >= 1 && data.minSdkVersion <= 60
+        && data.targetSdkVersion is number && data.targetSdkVersion >= 1 && data.targetSdkVersion <= 60
+        && isBoundedStringList(data.supportedAbis, 6)
+        && isBoundedStringList(data.supportedDensities, 10)
+        && isBoundedStringList(data.supportedLanguages, 40)
+        && isBoundedStringList(data.permissions, 50)
+        && isBoundedStringList(data.requiredFeatures, 30)
+        && data.downloadCount is number && data.downloadCount >= 0
+        && isBoundedString(data.signingSummary, 0, 240)
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidApplicationVersion(data, appId) {
+      return data.keys().hasAll([
+          'appId', 'versionName', 'versionCode', 'minSdkVersion', 'targetSdkVersion',
+          'packageName', 'applicationLabel', 'releaseNotes', 'status',
+          'originalAabDriveFileId', 'originalAabDrivePath', 'originalAabSha256',
+          'originalAabSize', 'supportedAbis', 'nativeLibraries', 'screenDensities',
+          'languages', 'permissions', 'requiredFeatures', 'dynamicFeatureModules',
+          'signingSummary', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'appId', 'versionName', 'versionCode', 'minSdkVersion', 'targetSdkVersion',
+          'packageName', 'applicationLabel', 'releaseNotes', 'status',
+          'originalAabDriveFileId', 'originalAabDrivePath', 'originalAabSha256',
+          'originalAabSize', 'supportedAbis', 'nativeLibraries', 'screenDensities',
+          'languages', 'permissions', 'requiredFeatures', 'dynamicFeatureModules',
+          'signingSummary', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.appId == appId
+        && isBoundedString(data.versionName, 1, 64)
+        && data.versionCode is number && data.versionCode >= 1
+        && data.minSdkVersion is number && data.minSdkVersion >= 1 && data.minSdkVersion <= 60
+        && data.targetSdkVersion is number && data.targetSdkVersion >= 1 && data.targetSdkVersion <= 60
+        && isBoundedString(data.packageName, 3, 180)
+        && isBoundedString(data.applicationLabel, 1, 120)
+        && isBoundedString(data.releaseNotes, 0, 3000)
+        && data.status in ['processing', 'ready', 'published', 'archived', 'failed']
+        && isBoundedString(data.originalAabDriveFileId, 0, 128)
+        && isBoundedString(data.originalAabDrivePath, 0, 300)
+        && isBoundedString(data.originalAabSha256, 64, 64)
+        && data.originalAabSha256.matches('^[a-f0-9]{64}$')
+        && data.originalAabSize is number && data.originalAabSize >= 0
+        && isBoundedStringList(data.supportedAbis, 6)
+        && isBoundedStringList(data.nativeLibraries, 60)
+        && isBoundedStringList(data.screenDensities, 10)
+        && isBoundedStringList(data.languages, 40)
+        && isBoundedStringList(data.permissions, 50)
+        && isBoundedStringList(data.requiredFeatures, 30)
+        && isBoundedStringList(data.dynamicFeatureModules, 20)
+        && isBoundedString(data.signingSummary, 0, 300)
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidApkArtifact(data, appId) {
+      return data.keys().hasAll([
+          'appId', 'versionId', 'versionName', 'versionCode', 'artifactType', 'abi',
+          'densities', 'languages', 'minSdkVersion', 'targetSdkVersion', 'fileName',
+          'fileSize', 'sha256', 'driveFileId', 'drivePath', 'localCacheKey', 'splits',
+          'signatureStatus', 'createdByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'appId', 'versionId', 'versionName', 'versionCode', 'artifactType', 'abi',
+          'densities', 'languages', 'minSdkVersion', 'targetSdkVersion', 'fileName',
+          'fileSize', 'sha256', 'driveFileId', 'drivePath', 'localCacheKey', 'splits',
+          'signatureStatus', 'createdByUid', 'createdAt'
+        ])
+        && data.appId == appId
+        && isValidId(data.versionId)
+        && isBoundedString(data.versionName, 1, 64)
+        && data.versionCode is number && data.versionCode >= 1
+        && data.artifactType in ['universal_apk', 'abi_apks', 'split_apk']
+        && data.abi in ['universal', 'arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86']
+        && isBoundedStringList(data.densities, 10)
+        && isBoundedStringList(data.languages, 40)
+        && data.minSdkVersion is number && data.minSdkVersion >= 1 && data.minSdkVersion <= 60
+        && data.targetSdkVersion is number && data.targetSdkVersion >= 1 && data.targetSdkVersion <= 60
+        && isBoundedString(data.fileName, 1, 180)
+        && data.fileSize is number && data.fileSize >= 0
+        && isBoundedString(data.sha256, 64, 64)
+        && data.sha256.matches('^[a-f0-9]{64}$')
+        && isBoundedString(data.driveFileId, 0, 128)
+        && isBoundedString(data.drivePath, 0, 300)
+        && isBoundedString(data.localCacheKey, 0, 128)
+        && isBoundedStringList(data.splits, 25)
+        && isBoundedString(data.signatureStatus, 0, 180)
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAabUploadJob(data) {
+      return data.keys().hasAll([
+          'appId', 'appName', 'fileName', 'fileSize', 'sha256', 'packageName',
+          'versionName', 'versionCode', 'status', 'driveFileId', 'artifactsGenerated',
+          'errorMessage', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'appId', 'appName', 'fileName', 'fileSize', 'sha256', 'packageName',
+          'versionName', 'versionCode', 'status', 'driveFileId', 'artifactsGenerated',
+          'errorMessage', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && isBoundedString(data.appId, 0, 128)
+        && isBoundedString(data.appName, 1, 120)
+        && isBoundedString(data.fileName, 1, 180)
+        && data.fileSize is number && data.fileSize >= 0
+        && isBoundedString(data.sha256, 0, 64)
+        && isBoundedString(data.packageName, 0, 180)
+        && isBoundedString(data.versionName, 0, 64)
+        && data.versionCode is number && data.versionCode >= 0
+        && data.status in ['validating', 'uploading_aab', 'analyzing', 'generating_apks', 'uploading_apks', 'completed', 'failed']
+        && isBoundedString(data.driveFileId, 0, 128)
+        && data.artifactsGenerated is number && data.artifactsGenerated >= 0
+        && isBoundedString(data.errorMessage, 0, 500)
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDriveFileRecord(data) {
+      return data.keys().hasAll([
+          'driveFileId', 'fileName', 'drivePath', 'fileRole', 'appId', 'appName',
+          'versionName', 'fileSize', 'sha256', 'syncStatus', 'lastVerifiedAt',
+          'createdByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'driveFileId', 'fileName', 'drivePath', 'fileRole', 'appId', 'appName',
+          'versionName', 'fileSize', 'sha256', 'syncStatus', 'lastVerifiedAt',
+          'createdByUid', 'createdAt'
+        ])
+        && isBoundedString(data.driveFileId, 1, 128)
+        && isBoundedString(data.fileName, 1, 180)
+        && isBoundedString(data.drivePath, 1, 300)
+        && data.fileRole in ['original_aab', 'generated_apk', 'icon', 'screenshot']
+        && isBoundedString(data.appId, 0, 128)
+        && isBoundedString(data.appName, 1, 120)
+        && isBoundedString(data.versionName, 0, 64)
+        && data.fileSize is number && data.fileSize >= 0
+        && isBoundedString(data.sha256, 0, 64)
+        && data.syncStatus in ['synced', 'missing', 'deleted', 'failed']
+        && data.lastVerifiedAt is timestamp
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDeviceProfile(data) {
+      return data.keys().hasAll([
+          'ownerId', 'deviceName', 'androidVersion', 'apiLevel', 'manufacturer',
+          'model', 'abi', 'screenDensity', 'screenResolution', 'source',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'deviceName', 'androidVersion', 'apiLevel', 'manufacturer',
+          'model', 'abi', 'screenDensity', 'screenResolution', 'source',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.deviceName, 1, 120)
+        && isBoundedString(data.androidVersion, 1, 32)
+        && data.apiLevel is number && data.apiLevel >= 1 && data.apiLevel <= 60
+        && isBoundedString(data.manufacturer, 0, 80)
+        && isBoundedString(data.model, 0, 80)
+        && data.abi in ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86', 'unknown']
+        && isBoundedString(data.screenDensity, 1, 32)
+        && isBoundedString(data.screenResolution, 1, 32)
+        && data.source in ['detected', 'manual', 'bundletool_spec']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDownloadLog(data) {
+      return data.keys().hasAll([
+          'appId', 'appName', 'versionName', 'artifactName', 'abi', 'deviceModel',
+          'androidVersion', 'status', 'sha256', 'fileSize', 'createdByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'appId', 'appName', 'versionName', 'artifactName', 'abi', 'deviceModel',
+          'androidVersion', 'status', 'sha256', 'fileSize', 'createdByUid', 'createdAt'
+        ])
+        && isValidId(data.appId)
+        && isBoundedString(data.appName, 1, 120)
+        && isBoundedString(data.versionName, 1, 64)
+        && isBoundedString(data.artifactName, 1, 180)
+        && isBoundedString(data.abi, 1, 32)
+        && isBoundedString(data.deviceModel, 0, 100)
+        && isBoundedString(data.androidVersion, 0, 32)
+        && data.status in ['started', 'completed', 'failed']
+        && isBoundedString(data.sha256, 0, 64)
+        && data.fileSize is number && data.fileSize >= 0
+        && isValidId(data.createdByUid)
+        && data.createdByUid == request.auth.uid
+        && data.createdAt == request.time;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'actorUid', 'actorEmail', 'action', 'targetType', 'targetId', 'summary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'actorUid', 'actorEmail', 'action', 'targetType', 'targetId', 'summary', 'createdAt'
+        ])
+        && isValidId(data.actorUid)
+        && data.actorUid == request.auth.uid
+        && isBoundedString(data.actorEmail, 3, 254)
+        && isBoundedString(data.action, 2, 80)
+        && isBoundedString(data.targetType, 2, 64)
+        && isBoundedString(data.targetId, 1, 128)
+        && isBoundedString(data.summary, 1, 400)
+        && data.createdAt == request.time;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+
+    // Administrators (PII-isolated)
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(adminId)
+        && isValidAdminUser(incoming())
+        && incoming().uid == adminId
+        && incoming().createdAt == request.time
+        && isAdmin();
+      allow update: if isValidId(adminId)
+        && isValidAdminUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role'])
+        && isAdmin();
+      allow delete: if isValidId(adminId) && isAdmin();
+    }
+
+    // Platform & Google Drive Settings (Admin-only)
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(settingId)
+        && isValidPlatformSettings(incoming())
+        && isAdmin();
+      allow update: if isValidId(settingId)
+        && isValidPlatformSettings(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'rootFolderId', 'rootFolderName', 'originalAabFolderId',
+          'generatedApkFolderId', 'connectedEmail', 'updatedByUid', 'updatedAt'
+        ])
+        && isAdmin();
+      allow delete: if isValidId(settingId) && isAdmin();
+    }
+
+    // Categories (Public read, Admin write)
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if resource.data.sortOrder >= 0;
+      allow create: if isValidId(categoryId)
+        && isValidCategory(incoming())
+        && incoming().createdAt == request.time
+        && isAdmin();
+      allow update: if isValidId(categoryId)
+        && isValidCategory(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'slug', 'description', 'sortOrder'])
+        && isAdmin();
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    // Applications (Public read ONLY when published == true; Admin full access)
+    match /applications/{appId} {
+      allow get: if isValidId(appId) && (existing().published == true || isAdmin());
+      allow list: if resource.data.published == true || isAdmin();
+      allow create: if isValidId(appId)
+        && isValidApplication(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isValidId(appId)
+        && isValidApplication(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'slug', 'packageName', 'developer', 'categoryId', 'categoryName',
+            'shortDescription', 'description', 'iconUrl', 'screenshots', 'published',
+            'latestVersionId', 'latestVersionName', 'latestVersionCode', 'latestFileSize',
+            'minSdkVersion', 'targetSdkVersion', 'supportedAbis', 'supportedDensities',
+            'supportedLanguages', 'permissions', 'requiredFeatures', 'downloadCount',
+            'signingSummary', 'updatedAt'
+          ]))
+          || (
+            isVerifiedUser()
+            && existing().published == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['downloadCount', 'updatedAt'])
+            && incoming().downloadCount == existing().downloadCount + 1
+          )
+        );
+      allow delete: if isValidId(appId) && isAdmin();
+
+      // Master Gate Subcollection: Versions
+      match /versions/{versionId} {
+        allow get: if isValidId(appId) && isValidId(versionId) && (
+          isAdmin()
+          || (
+            existing().status == 'published'
+            && get(/databases/$(database)/documents/applications/$(appId)).data.published == true
+          )
+        );
+        allow list: if isValidId(appId) && (
+          isAdmin()
+          || (
+            resource.data.status == 'published'
+            && get(/databases/$(database)/documents/applications/$(appId)).data.published == true
+          )
+        );
+        allow create: if isValidId(appId) && isValidId(versionId)
+          && isValidApplicationVersion(incoming(), appId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/applications/$(appId))
+          && isAdmin();
+        allow update: if isValidId(appId) && isValidId(versionId)
+          && isValidApplicationVersion(incoming(), appId)
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (existing().status != 'archived' || isAdmin())
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'releaseNotes', 'status', 'signingSummary', 'updatedAt'
+          ])
+          && isAdmin();
+        allow delete: if isValidId(appId) && isValidId(versionId) && isAdmin();
+      }
+
+      // Master Gate Subcollection: APK Artifacts
+      match /artifacts/{artifactId} {
+        allow get: if isValidId(appId) && isValidId(artifactId) && (
+          isAdmin()
+          || get(/databases/$(database)/documents/applications/$(appId)).data.published == true
+        );
+        allow list: if isValidId(appId) && (
+          isAdmin()
+          || (
+            resource.data.appId == appId
+            && get(/databases/$(database)/documents/applications/$(appId)).data.published == true
+          )
+        );
+        allow create: if isValidId(appId) && isValidId(artifactId)
+          && isValidApkArtifact(incoming(), appId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/applications/$(appId))
+          && isAdmin();
+        allow update: if isValidId(appId) && isValidId(artifactId)
+          && isValidApkArtifact(incoming(), appId)
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['driveFileId', 'drivePath', 'signatureStatus'])
+          && isAdmin();
+        allow delete: if isValidId(appId) && isValidId(artifactId) && isAdmin();
+      }
+    }
+
+    // AAB Upload Processing Queue (Admin-only)
+    match /aab_uploads/{uploadId} {
+      allow get: if isValidId(uploadId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(uploadId)
+        && isValidAabUploadJob(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isValidId(uploadId)
+        && isValidAabUploadJob(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (existing().status != 'completed' || isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'appId', 'packageName', 'versionName', 'versionCode',
+          'status', 'driveFileId', 'artifactsGenerated', 'errorMessage', 'updatedAt'
+        ])
+        && isAdmin();
+      allow delete: if isValidId(uploadId) && isAdmin();
+    }
+
+    // Google Drive File Integrity Registry (Admin-only)
+    match /google_drive_files/{fileDocId} {
+      allow get: if isValidId(fileDocId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(fileDocId)
+        && isValidDriveFileRecord(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().lastVerifiedAt == request.time
+        && isAdmin();
+      allow update: if isValidId(fileDocId)
+        && isValidDriveFileRecord(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().lastVerifiedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['syncStatus', 'lastVerifiedAt', 'driveFileId'])
+        && isAdmin();
+      allow delete: if isValidId(fileDocId) && isAdmin();
+    }
+
+    // User Saved Device Profiles (Strictly owner or admin)
+    match /device_profiles/{profileId} {
+      allow get: if isValidId(profileId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(profileId)
+        && isValidDeviceProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(profileId)
+        && isValidDeviceProfile(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'deviceName', 'androidVersion', 'apiLevel', 'manufacturer',
+          'model', 'abi', 'screenDensity', 'screenResolution', 'source', 'updatedAt'
+        ])
+        && (isOwner(existing().ownerId) || isAdmin());
+      allow delete: if isValidId(profileId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    // Download Analytics Logs (Owner or Admin read, Verified user create)
+    match /download_logs/{logId} {
+      allow get: if isValidId(logId) && (isOwner(existing().createdByUid) || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.createdByUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(logId)
+        && isVerifiedUser()
+        && isValidDownloadLog(incoming())
+        && exists(/databases/$(database)/documents/applications/$(incoming().appId));
+      allow update: if false;
+      allow delete: if isValidId(logId) && isAdmin();
+    }
+
+    // Immutable Admin Audit Logs
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId)
+        && isValidAuditLog(incoming())
+        && isAdmin();
+      allow update, delete: if false;
+    }
+  }
+}
