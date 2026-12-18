@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Check, Cpu, FileJson, Save, Smartphone, Upload, X } from 'lucide-react';
 import type { User } from 'firebase/auth';
-import { DEVICE_PRESETS, detectVisitorDevice } from '../lib/deviceDetector.ts';
+import { DEVICE_PRESETS, detectVisitorDevice, parseBundletoolDeviceSpecClient } from '../lib/deviceDetector.ts';
 import { saveUserDeviceProfile } from '../lib/firestoreStore.ts';
 import { sdkToAndroidLabel, type AndroidAbi, type DeviceProfile } from '../types/droidhub.ts';
 
@@ -100,22 +100,14 @@ export function DeviceProfileModal({
     }
   };
 
-  const handleParseSpec = async () => {
+  const handleParseSpec = () => {
     setBusy(true);
     setErrorMessage(null);
     setStatusMessage(null);
     try {
-      const res = await fetch('/api/compatibility/parse-spec', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rawJson: specJson }),
-      });
-      const data = (await res.json()) as { profile?: DeviceProfile; error?: string };
-      if (!res.ok || !data.profile) {
-        throw new Error(data.error || 'Could not parse device-spec JSON.');
-      }
-      onSelectDevice(data.profile);
-      setStatusMessage(`Applied bundletool profile: API ${data.profile.apiLevel}, ${data.profile.abi}.`);
+      const profile = parseBundletoolDeviceSpecClient(specJson);
+      onSelectDevice(profile);
+      setStatusMessage(`Applied bundletool profile: API ${profile.apiLevel}, ${profile.abi}.`);
       setTimeout(() => onClose(), 500);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Invalid bundletool device-spec JSON.');
@@ -456,7 +448,7 @@ export function DeviceProfileModal({
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => void handleParseSpec()}
+                  onClick={() => handleParseSpec()}
                   className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors disabled:opacity-60"
                 >
                   <FileJson className="w-4 h-4" />

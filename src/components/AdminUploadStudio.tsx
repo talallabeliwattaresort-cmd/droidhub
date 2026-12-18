@@ -10,7 +10,15 @@ import {
   ShieldCheck,
   Upload,
 } from 'lucide-react';
-import { adminApiFetch } from '../lib/firebase.ts';
+import {
+  analyzeAabBytesClient,
+  createSampleAabFileClient,
+  generateArtifactsFromAabClient,
+} from '../lib/aabClientProcessor.ts';
+import {
+  ensureNestedDriveFolderPathClient,
+  uploadFileToDriveClient,
+} from '../lib/driveClient.ts';
 import { recordFailedAabUpload, saveProcessedReleaseToFirestore } from '../lib/firestoreStore.ts';
 import {
   formatBytes,
@@ -27,6 +35,7 @@ interface AdminUploadStudioProps {
   apps: ApplicationDoc[];
   categories: CategoryDoc[];
   driveSettings: PlatformSettingsDoc | null;
+  driveAccessToken: string;
   onRequireDriveSetup: () => void;
   onReleaseSaved: () => Promise<void>;
 }
@@ -95,6 +104,7 @@ export function AdminUploadStudio({
   apps,
   categories,
   driveSettings,
+  driveAccessToken,
   onRequireDriveSetup,
   onReleaseSaved,
 }: AdminUploadStudioProps) {
@@ -161,17 +171,7 @@ export function AdminUploadStudio({
     setSuccessNotice(null);
 
     try {
-      const res = await adminApiFetch('/api/admin/aab/generate-sample', {
-        method: 'POST',
-        body: JSON.stringify({ preset: presetId }),
-      });
-      if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(err.error || 'Could not generate sample .aab file.');
-      }
-      const blob = await res.blob();
-      const suggested = res.headers.get('X-Suggested-Filename') || `${presetId}.aab`;
-      const file = new File([blob], suggested, { type: 'application/octet-stream' });
+      const file = await createSampleAabFileClient(presetId);
 
       setTargetAppId('new');
       setAppName(preset.name);
@@ -198,27 +198,94 @@ export function AdminUploadStudio({
       setValidationError('Please select a valid .aab file to upload.');
       return;
     }
+    if (!driveAccessToken) {
+      setValidationError('Google Drive session expired. Please sign in again.');
+      return;
+    }
 
     setValidationError(null);
     setSuccessNotice(null);
     setProcessed(null);
-    setProcessingStep('Validating .aab signature, computing SHA-256, uploading to Google Drive, and generating APK artifacts...');
+    setProcessingStep('Step 1/4: Validating .aab structure, computing SHA-256, and inspecting manifest...');
 
     try {
-      const formData = new FormData();
-      formData.append('aabFile', selectedFile);
-      formData.append('appName', appName.trim() || selectedFile.name.replace(/\.aab$/i, ''));
-      formData.append('originalAabFolderId', driveSettings.originalAabFolderId);
-      formData.append('generatedApkFolderId', driveSettings.generatedApkFolderId);
+      const bytes = new Uint8Array(await selectedFile.arrayBuffer());
+      const { analysis, zip } = await analyzeAabBytesClient(bytes, selectedFile.name);
+      const resolvedAppName = appName.trim() || analysis.applicationLabel || selectedFile.name.replace(/\.aab$/i, '');
 
-      const res = await adminApiFetch('/api/admin/aab/process', {
-        method: 'POST',
-        body: formData,
+      setProcessingStep(`Step 2/4: Uploading original ${selectedFile.name} to Google Drive (Original_AAB)...`);
+      const origVersionFolderId = await ensureNestedDriveFolderPathClient(
+        driveAccessToken,
+        driveSettings.originalAabFolderId,
+        [resolvedAppName, analysis.versionName],
+      );
+      const uploadedOrig = await uploadFileToDriveClient(driveAccessToken, {
+        parentFolderId: origVersionFolderId,
+        fileName: selectedFile.name,
+        mimeType: 'application/octet-stream',
+        bytes,
+        expectedSha256: analysis.sha256,
       });
-      const data = (await res.json()) as ProcessedPayload & { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || 'AAB processing failed.');
+
+      setProcessingStep('Step 3/4: Building Universal APK & ABI-specific split .apks packages...');
+      const builtArtifacts = await generateArtifactsFromAabClient(zip, analysis, resolvedAppName);
+
+      setProcessingStep(
+        `Step 4/4: Uploading ${builtArtifacts.length} generated APK artifact(s) to Google Drive (Generated_APK)...`,
+      );
+      const genVersionFolderId = await ensureNestedDriveFolderPathClient(
+        driveAccessToken,
+        driveSettings.generatedApkFolderId,
+        [resolvedAppName, analysis.versionName],
+      );
+
+      const uploadedArtifacts: GeneratedArtifactSummary[] = [];
+      for (let i = 0; i < builtArtifacts.length; i++) {
+        const art = builtArtifacts[i];
+        setProcessingStep(
+          `Step 4/4: Uploading artifact ${i + 1}/${builtArtifacts.length} (${art.fileName}) to Google Drive...`,
+        );
+        const up = await uploadFileToDriveClient(driveAccessToken, {
+          parentFolderId: genVersionFolderId,
+          fileName: art.fileName,
+          mimeType:
+            art.artifactType === 'universal_apk'
+              ? 'application/vnd.android.package-archive'
+              : 'application/zip',
+          bytes: art.bytes,
+          expectedSha256: art.sha256,
+        });
+        if (!up.sha256Verified) {
+          throw new Error(`SHA-256 checksum mismatch after uploading ${art.fileName} to Google Drive.`);
+        }
+        uploadedArtifacts.push({
+          artifactType: art.artifactType,
+          abi: art.abi,
+          densities: art.densities,
+          languages: art.languages,
+          fileName: art.fileName,
+          fileSize: art.fileSize,
+          sha256: art.sha256,
+          localCacheKey: art.localCacheKey,
+          splits: art.splits,
+          signatureStatus: art.signatureStatus,
+          driveFileId: up.id,
+          drivePath: `${driveSettings.rootFolderName}/Generated_APK/${resolvedAppName}/${analysis.versionName}/${art.fileName}`,
+        });
       }
+
+      const data: ProcessedPayload = {
+        analysis,
+        originalAab: {
+          driveFileId: uploadedOrig.id,
+          drivePath: `${driveSettings.rootFolderName}/Original_AAB/${resolvedAppName}/${analysis.versionName}/${selectedFile.name}`,
+          fileName: selectedFile.name,
+          fileSize: analysis.fileSize,
+          sha256: analysis.sha256,
+          sha256Verified: uploadedOrig.sha256Verified,
+        },
+        artifacts: uploadedArtifacts,
+      };
 
       setProcessed(data);
       if (!appName.trim()) {
@@ -541,8 +608,8 @@ export function AdminUploadStudio({
           >
             {processingStep ? (
               <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Processing Bundle &amp; Syncing to Drive...
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <span className="truncate">{processingStep}</span>
               </>
             ) : (
               <>

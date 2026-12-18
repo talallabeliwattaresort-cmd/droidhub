@@ -9,6 +9,10 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { cacheArtifactBytesLocal, getCachedArtifactBytesLocal, sha256Hex } from '../lib/aabClientProcessor.ts';
+import { evaluateCompatibilityClient } from '../lib/deviceDetector.ts';
+import { downloadDriveFileClient } from '../lib/driveClient.ts';
+import { getCachedDriveToken } from '../lib/firebase.ts';
 import { fetchArtifactsForApp, recordVerifiedDownload } from '../lib/firestoreStore.ts';
 import {
   formatBytes,
@@ -28,12 +32,6 @@ interface SmartInstallModalProps {
   onClose: () => void;
 }
 
-async function computeBufferSha256(buf: ArrayBuffer): Promise<string> {
-  const hashBuffer = await crypto.subtle.digest('SHA-256', buf);
-  return Array.from(new Uint8Array(hashBuffer))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
 
 export function SmartInstallModal({
   open,
@@ -63,28 +61,25 @@ export function SmartInstallModal({
 
     const run = async () => {
       try {
-        const list = preloadedArtifacts && preloadedArtifacts.length > 0 ? preloadedArtifacts : await fetchArtifactsForApp(app.id);
+        const list =
+          preloadedArtifacts && preloadedArtifacts.length > 0
+            ? preloadedArtifacts
+            : await fetchArtifactsForApp(app.id);
         if (cancelled) return;
         setArtifacts(list);
 
-        const res = await fetch('/api/compatibility/evaluate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            app: {
-              name: app.name,
-              minSdkVersion: app.minSdkVersion,
-              targetSdkVersion: app.targetSdkVersion,
-              supportedAbis: app.supportedAbis,
-              supportedDensities: app.supportedDensities,
-              requiredFeatures: app.requiredFeatures,
-            },
-            artifacts: list,
-            device,
-          }),
-        });
-        const data = (await res.json()) as CompatibilityResult & { error?: string };
-        if (!res.ok) throw new Error(data.error || 'Compatibility check failed.');
+        const data = evaluateCompatibilityClient(
+          {
+            name: app.name,
+            minSdkVersion: app.minSdkVersion,
+            targetSdkVersion: app.targetSdkVersion,
+            supportedAbis: app.supportedAbis,
+            supportedDensities: app.supportedDensities,
+            requiredFeatures: app.requiredFeatures,
+          },
+          list,
+          device,
+        );
         if (cancelled) return;
         setEvaluation(data);
         setSelectedArtifactId(data.recommendedArtifact?.id || list[0]?.id || '');
@@ -116,67 +111,106 @@ export function SmartInstallModal({
     setVerifiedHash(null);
 
     try {
-      const sessionRes = await fetch('/api/downloads/session', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          appId: app.id,
-          appName: app.name,
-          versionName: activeArtifact.versionName,
-          fileName: activeArtifact.fileName,
-          sha256: activeArtifact.sha256,
-          fileSize: activeArtifact.fileSize,
-          localCacheKey: activeArtifact.localCacheKey,
-          driveFileId: activeArtifact.driveFileId,
-          artifactType: activeArtifact.artifactType,
-          abi: activeArtifact.abi,
-        }),
-      });
-      const sessionData = (await sessionRes.json()) as {
-        downloadUrl?: string;
-        sha256?: string;
-        fileName?: string;
-        error?: string;
-      };
-      if (!sessionRes.ok || !sessionData.downloadUrl) {
-        throw new Error(sessionData.error || 'Could not authorize download session.');
+      let packageBytes: Uint8Array | null = null;
+
+      // Tier 1: Local IndexedDB verified artifact cache
+      const localCached = await getCachedArtifactBytesLocal(activeArtifact.sha256);
+      if (localCached) {
+        setProgressPct(90);
+        packageBytes = localCached;
       }
 
-      const streamRes = await fetch(sessionData.downloadUrl);
-      if (!streamRes.ok) {
-        const errJson = (await streamRes.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errJson.error || `Download failed with status ${streamRes.status}`);
-      }
-
-      const contentLength = Number(streamRes.headers.get('Content-Length') || activeArtifact.fileSize || 0);
-      const reader = streamRes.body?.getReader();
-      const chunks: Uint8Array[] = [];
-      let received = 0;
-
-      if (reader) {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            chunks.push(value);
-            received += value.length;
-            if (contentLength > 0) {
-              setProgressPct(Math.min(95, Math.round((received / contentLength) * 95)));
-            }
+      // Tier 2: Direct Google Drive API v3 binary download when authorized Drive token is active in memory
+      if (!packageBytes) {
+        const driveToken = getCachedDriveToken();
+        if (driveToken && activeArtifact.driveFileId) {
+          try {
+            const driveBytes = await downloadDriveFileClient(
+              driveToken,
+              activeArtifact.driveFileId,
+              (pct) => setProgressPct(pct),
+            );
+            packageBytes = driveBytes;
+            await cacheArtifactBytesLocal(activeArtifact.sha256, driveBytes);
+          } catch {
+            // Fall through to backend stream if Drive token expired or inaccessible
           }
         }
       }
 
-      setDownloadState('verifying');
-      const totalBytes = chunks.reduce((sum, c) => sum + c.length, 0);
-      const merged = new Uint8Array(totalBytes);
-      let offset = 0;
-      for (const chunk of chunks) {
-        merged.set(chunk, offset);
-        offset += chunk.length;
+      // Tier 3: Node/Express backend signed download session (available when deployed with server.ts)
+      if (!packageBytes) {
+        const sessionRes = await fetch('/api/downloads/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            appId: app.id,
+            appName: app.name,
+            versionName: activeArtifact.versionName,
+            fileName: activeArtifact.fileName,
+            sha256: activeArtifact.sha256,
+            fileSize: activeArtifact.fileSize,
+            localCacheKey: activeArtifact.localCacheKey,
+            driveFileId: activeArtifact.driveFileId,
+            artifactType: activeArtifact.artifactType,
+            abi: activeArtifact.abi,
+          }),
+        });
+
+        if (sessionRes.status === 405 || sessionRes.status === 404) {
+          throw new Error(
+            'This package is stored privately in Google Drive. Sign in through the Admin Console with authorized Google Drive access to stream it directly, or deploy DroidHub with its Node backend server for public proxied downloads.',
+          );
+        }
+
+        const sessionData = (await sessionRes.json().catch(() => ({}))) as {
+          downloadUrl?: string;
+          sha256?: string;
+          fileName?: string;
+          error?: string;
+        };
+        if (!sessionRes.ok || !sessionData.downloadUrl) {
+          throw new Error(sessionData.error || 'Could not authorize download session.');
+        }
+
+        const streamRes = await fetch(sessionData.downloadUrl);
+        if (!streamRes.ok) {
+          const errJson = (await streamRes.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || `Download failed with status ${streamRes.status}`);
+        }
+
+        const contentLength = Number(streamRes.headers.get('Content-Length') || activeArtifact.fileSize || 0);
+        const reader = streamRes.body?.getReader();
+        const chunks: Uint8Array[] = [];
+        let received = 0;
+
+        if (reader) {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              chunks.push(value);
+              received += value.length;
+              if (contentLength > 0) {
+                setProgressPct(Math.min(95, Math.round((received / contentLength) * 95)));
+              }
+            }
+          }
+          const totalBytes = chunks.reduce((sum, c) => sum + c.length, 0);
+          const merged = new Uint8Array(totalBytes);
+          let offset = 0;
+          for (const chunk of chunks) {
+            merged.set(chunk, offset);
+            offset += chunk.length;
+          }
+          packageBytes = merged;
+        } else {
+          packageBytes = new Uint8Array(await streamRes.arrayBuffer());
+        }
       }
 
-      const computedSha = await computeBufferSha256(merged.buffer);
+      setDownloadState('verifying');
+      const computedSha = await sha256Hex(packageBytes);
       if (computedSha.toLowerCase() !== activeArtifact.sha256.toLowerCase()) {
         throw new Error('SHA-256 checksum mismatch! Download discarded to protect device integrity.');
       }
@@ -184,7 +218,7 @@ export function SmartInstallModal({
       setProgressPct(100);
 
       // Trigger real browser file save
-      const blob = new Blob([merged], {
+      const blob = new Blob([packageBytes.slice().buffer], {
         type:
           activeArtifact.artifactType === 'universal_apk'
             ? 'application/vnd.android.package-archive'

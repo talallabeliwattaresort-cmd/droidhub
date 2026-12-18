@@ -26,7 +26,15 @@ import {
   Upload,
 } from 'lucide-react';
 import {
-  adminApiFetch,
+  deleteDriveFileClient,
+  getDriveStorageQuotaClient,
+  initializeDroidHubRootStructureClient,
+  listDriveFoldersClient,
+  verifyDriveFilesClient,
+  type DriveFolderItem,
+  type DriveQuotaInfo,
+} from '../lib/driveClient.ts';
+import {
   BOOTSTRAPPED_ADMIN_EMAIL,
   isBootstrappedAdminUser,
 } from '../lib/firebase.ts';
@@ -73,20 +81,6 @@ type AdminSection =
   | 'analytics'
   | 'settings';
 
-interface DriveQuota {
-  userEmail: string;
-  userDisplayName: string;
-  limitBytes: number;
-  usageBytes: number;
-  usageInDriveBytes: number;
-  usageInTrashBytes: number;
-}
-
-interface DriveFolderItem {
-  id: string;
-  name: string;
-  modifiedTime?: string;
-}
 
 interface AdminDashboardProps {
   user: User | null;
@@ -136,7 +130,7 @@ export function AdminDashboard({
   const [downloadLogs, setDownloadLogs] = useState<DownloadLogDoc[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogDoc[]>([]);
 
-  const [driveQuota, setDriveQuota] = useState<DriveQuota | null>(null);
+  const [driveQuota, setDriveQuota] = useState<DriveQuotaInfo | null>(null);
   const [driveFolders, setDriveFolders] = useState<DriveFolderItem[]>([]);
   const [selectedExistingFolderId, setSelectedExistingFolderId] = useState('');
   const [customRootName, setCustomRootName] = useState('DroidHub');
@@ -189,18 +183,13 @@ export function AdminDashboard({
       setDownloadLogs(dlLogs);
       setAuditLogs(audits);
 
-      // Fetch real Google Drive quota and folders
-      const [quotaRes, foldersRes] = await Promise.all([
-        adminApiFetch('/api/admin/drive/quota'),
-        adminApiFetch('/api/admin/drive/folders'),
+      // Fetch real Google Drive quota and folders directly via Google Drive API v3
+      const [quotaInfo, foldersList] = await Promise.all([
+        getDriveStorageQuotaClient(driveAccessToken),
+        listDriveFoldersClient(driveAccessToken),
       ]);
-      if (quotaRes.ok) {
-        setDriveQuota((await quotaRes.json()) as DriveQuota);
-      }
-      if (foldersRes.ok) {
-        const fData = (await foldersRes.json()) as { folders?: DriveFolderItem[] };
-        setDriveFolders(fData.folders || []);
-      }
+      setDriveQuota(quotaInfo);
+      setDriveFolders(foldersList);
     } catch (err) {
       setDriveError(err instanceof Error ? err.message : 'Unable to load admin workspace.');
     } finally {
@@ -231,28 +220,19 @@ export function AdminDashboard({
   };
 
   const handleInitializeDriveRoot = async (useExisting: boolean) => {
+    if (!driveAccessToken) {
+      setDriveError('Google Drive session expired. Please sign in again.');
+      return;
+    }
     setDriveBusy(true);
     setDriveError(null);
     setDriveBanner(null);
     try {
-      const res = await adminApiFetch('/api/admin/drive/init-root', {
-        method: 'POST',
-        body: JSON.stringify(
-          useExisting && selectedExistingFolderId
-            ? { existingRootFolderId: selectedExistingFolderId }
-            : { rootFolderName: customRootName.trim() || 'DroidHub' },
-        ),
-      });
-      const data = (await res.json()) as {
-        rootFolderId?: string;
-        rootFolderName?: string;
-        originalAabFolderId?: string;
-        generatedApkFolderId?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.rootFolderId || !data.originalAabFolderId || !data.generatedApkFolderId) {
-        throw new Error(data.error || 'Could not initialize Google Drive folder hierarchy.');
-      }
+      const data = await initializeDroidHubRootStructureClient(
+        driveAccessToken,
+        useExisting && selectedExistingFolderId ? selectedExistingFolderId : undefined,
+        customRootName.trim() || 'DroidHub',
+      );
 
       await saveDriveSettings({
         rootFolderId: data.rootFolderId,
@@ -281,26 +261,19 @@ export function AdminDashboard({
   };
 
   const handleVerifyAllDriveFiles = async () => {
-    if (driveFiles.length === 0) return;
+    if (driveFiles.length === 0 || !driveAccessToken) return;
     setDriveBusy(true);
     setDriveError(null);
     setDriveBanner(null);
     try {
-      const res = await adminApiFetch('/api/admin/drive/verify', {
-        method: 'POST',
-        body: JSON.stringify({ fileIds: driveFiles.map((f) => f.driveFileId) }),
-      });
-      const data = (await res.json()) as {
-        statuses?: Record<string, { status: 'synced' | 'missing' | 'deleted' }>;
-        error?: string;
-      };
-      if (!res.ok || !data.statuses) {
-        throw new Error(data.error || 'Drive integrity verification failed.');
-      }
+      const statuses = await verifyDriveFilesClient(
+        driveAccessToken,
+        driveFiles.map((f) => f.driveFileId),
+      );
 
       let missingCount = 0;
       for (const fileRec of driveFiles) {
-        const result = data.statuses[fileRec.driveFileId];
+        const result = statuses[fileRec.driveFileId];
         if (result) {
           if (result.status !== 'synced') missingCount += 1;
           await updateDriveFileSyncStatus(fileRec.id, result.status);
@@ -965,6 +938,7 @@ export function AdminDashboard({
               apps={apps}
               categories={categories}
               driveSettings={driveSettings}
+              driveAccessToken={driveAccessToken}
               onRequireDriveSetup={() => setSection('drive')}
               onReleaseSaved={async () => {
                 await Promise.all([loadAdminWorkspace(), onCatalogUpdated()]);
@@ -1234,14 +1208,10 @@ export function AdminDashboard({
                                     confirmLabel: 'Delete from Drive',
                                     destructive: true,
                                     action: async () => {
-                                      const res = await adminApiFetch(
-                                        `/api/admin/drive/files/${encodeURIComponent(df.driveFileId)}`,
-                                        { method: 'DELETE' },
-                                      );
-                                      if (!res.ok) {
-                                        const err = (await res.json().catch(() => ({}))) as { error?: string };
-                                        throw new Error(err.error || 'Failed to delete Drive file.');
+                                      if (!driveAccessToken) {
+                                        throw new Error('Google Drive session expired. Please sign in again.');
                                       }
+                                      await deleteDriveFileClient(driveAccessToken, df.driveFileId);
                                       await deleteDriveFileRegistryDoc(df.id);
                                       await createAuditLog(
                                         'DRIVE_FILE_DELETED',
