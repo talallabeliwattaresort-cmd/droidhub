@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, Download, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, XCircle } from 'lucide-react';
 import { evaluateAppQuickCompatibility } from '../lib/deviceDetector.ts';
 import { formatBytes, type ApplicationDoc, type DeviceProfile } from '../types/droidhub.ts';
 import { AppIcon } from './AppIcon.tsx';
@@ -8,13 +8,14 @@ interface AppCardProps {
   device: DeviceProfile;
   onSelect: (app: ApplicationDoc) => void;
   onInstall: (app: ApplicationDoc) => void;
+  compact?: boolean;
 }
 
-export function AppCard({ app, device, onSelect, onInstall }: AppCardProps) {
+export function AppCard({ app, device, onSelect, onInstall, compact = false }: AppCardProps) {
   const compat = evaluateAppQuickCompatibility(app, device);
 
   return (
-    <article className="group flex flex-col justify-between rounded-xl bg-white dark:bg-[#121826] border border-slate-200/90 dark:border-slate-800/90 p-5 transition-transform duration-200 hover:-translate-y-0.5 hover:border-slate-300 dark:hover:border-slate-700">
+    <article className="group relative flex flex-col justify-between rounded-[22px] dh-glass-card p-4 transition-all duration-200 hover:-translate-y-1 hover:shadow-[0_18px_38px_-14px_rgba(91,74,216,0.24)] dark:hover:shadow-[0_18px_38px_-14px_rgba(0,0,0,0.65)]">
       <div
         role="button"
         tabIndex={0}
@@ -25,61 +26,58 @@ export function AppCard({ app, device, onSelect, onInstall }: AppCardProps) {
             onSelect(app);
           }
         }}
-        className="cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-lg"
+        className="cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6D5CE7] rounded-2xl flex flex-col"
       >
-        <div className="flex items-start gap-4 mb-3.5">
-          <AppIcon src={app.iconUrl} name={app.name} size="md" />
-          <div className="min-w-0 flex-1">
-            <h3 className="text-base font-display font-bold text-slate-900 dark:text-slate-100 truncate group-hover:text-emerald-700 dark:group-hover:text-emerald-400 transition-colors">
-              {app.name}
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">{app.developer}</p>
-            <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mt-1.5 font-mono tabular-nums truncate">
-              <span className="font-sans">{app.categoryName}</span>
-              <span aria-hidden="true">·</span>
-              <span>v{app.latestVersionName}</span>
-              <span aria-hidden="true">·</span>
-              <span>{formatBytes(app.latestFileSize)}</span>
-            </div>
-          </div>
+        <div className="flex items-start justify-between gap-2 mb-3.5">
+          <AppIcon src={app.iconUrl} name={app.name} size={compact ? 'md' : 'lg'} />
+          <span
+            title={
+              compat.status === 'compatible'
+                ? 'Compatible with your active Android profile'
+                : compat.status === 'incompatible'
+                  ? 'Incompatible with current device profile'
+                  : `Requires API ${app.minSdkVersion}+ — confirm device specs`
+            }
+            className="p-1 rounded-full bg-white/75 dark:bg-[#1A2140]/80 border border-[#E5E9F8] dark:border-indigo-900/50 shrink-0"
+          >
+            {compat.status === 'compatible' ? (
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+            ) : compat.status === 'incompatible' ? (
+              <XCircle className="w-3.5 h-3.5 text-rose-500" />
+            ) : (
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
+            )}
+          </span>
         </div>
 
-        <p className="text-sm text-slate-600 dark:text-slate-300 line-clamp-2 leading-relaxed min-h-[2.625rem]">
-          {app.shortDescription || app.description || 'Verified Android package distributed through DroidHub.'}
-        </p>
-      </div>
+        <h3 className="text-[15px] font-display font-bold text-[#14192E] dark:text-white truncate group-hover:text-[#6D5CE7] dark:group-hover:text-[#A699FF] transition-colors">
+          {app.name}
+        </h3>
 
-      <div className="mt-4 pt-3.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 text-xs min-w-0">
-          {compat.status === 'compatible' ? (
+        <p className="text-xs text-[#636C87] dark:text-[#9AA4C4] truncate mt-0.5">
+          {app.shortDescription || app.developer || 'Verified Android release'}
+        </p>
+
+        <div className="flex items-center gap-1.5 text-[11px] text-[#7A84A2] dark:text-[#8691B5] mt-2 font-mono tabular-nums truncate">
+          <span>v{app.latestVersionName}</span>
+          <span aria-hidden="true">·</span>
+          <span>{formatBytes(app.latestFileSize)}</span>
+          {!compact && app.downloadCount > 0 && (
             <>
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              <span className="text-emerald-700 dark:text-emerald-400 font-medium truncate">Compatible</span>
-            </>
-          ) : compat.status === 'incompatible' ? (
-            <>
-              <XCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
-              <span className="text-red-700 dark:text-red-400 font-medium truncate">Incompatible</span>
-            </>
-          ) : (
-            <>
-              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-              <span className="text-amber-700 dark:text-amber-400 font-medium truncate">
-                API {app.minSdkVersion}+ · Check specs
-              </span>
+              <span aria-hidden="true">·</span>
+              <span>{app.downloadCount.toLocaleString()}</span>
             </>
           )}
         </div>
-
-        <button
-          type="button"
-          onClick={() => onInstall(app)}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0"
-        >
-          <Download className="w-3.5 h-3.5" />
-          Install
-        </button>
       </div>
+
+      <button
+        type="button"
+        onClick={() => onInstall(app)}
+        className="mt-4 w-full py-2 px-3 text-xs font-semibold rounded-full bg-[#E8ECF8] text-[#181E38] group-hover:bg-[#161B33] group-hover:text-white dark:bg-[#1F274A] dark:text-[#E5E9FF] dark:group-hover:bg-[#6D5CE7] dark:group-hover:text-white transition-colors whitespace-nowrap cursor-pointer"
+      >
+        Install
+      </button>
     </article>
   );
 }

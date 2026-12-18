@@ -1,6 +1,6 @@
 export type AndroidAbi = 'arm64-v8a' | 'armeabi-v7a' | 'x86_64' | 'x86' | 'unknown';
-export type ArtifactAbi = 'universal' | 'arm64-v8a' | 'armeabi-v7a' | 'x86_64' | 'x86';
-export type ArtifactType = 'universal_apk' | 'abi_apks' | 'split_apk';
+export type ArtifactAbi = 'universal' | 'master' | 'arm64-v8a' | 'armeabi-v7a' | 'x86_64' | 'x86';
+export type ArtifactType = 'master_apks' | 'universal_apk' | 'abi_apks' | 'split_apk';
 
 export interface CategoryDoc {
   id: string;
@@ -47,6 +47,7 @@ export interface ApplicationDoc {
   requiredFeatures: string[];
   downloadCount: number;
   signingSummary: string;
+  signingCertSha256?: string;
   createdByUid: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -75,6 +76,7 @@ export interface ApplicationVersionDoc {
   requiredFeatures: string[];
   dynamicFeatureModules: string[];
   signingSummary: string;
+  signingCertSha256?: string;
   createdByUid: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -100,6 +102,9 @@ export interface ApkArtifactDoc {
   localCacheKey: string;
   splits: string[];
   signatureStatus: string;
+  signingCertSha256?: string;
+  hasPublicMirror?: boolean;
+  publicChunkCount?: number;
   createdByUid: string;
   createdAt?: unknown;
 }
@@ -154,8 +159,44 @@ export interface DeviceProfile {
   screenResolution: string;
   browserInfo: string;
   locale: string;
-  source: 'detected' | 'manual' | 'bundletool_spec';
+  hardwareFeatures?: string[];
+  missingFields?: ('androidVersion' | 'abi' | 'screenDensity')[];
+  source: 'detected' | 'client_hints' | 'manual' | 'bundletool_spec';
   confidence: 'high' | 'partial' | 'unverified';
+}
+
+export interface VerificationReport {
+  fileExists: boolean;
+  sha256Verified: boolean;
+  packageNameVerified: boolean;
+  versionCodeVerified: boolean;
+  signingCertVerified: boolean;
+  splitsComplete: boolean;
+  deviceCompatible: boolean;
+  certificateSha256: string;
+  computedSha256: string;
+  packageName: string;
+  versionCode: number;
+  details: string[];
+}
+
+export interface PreparedPackageResult {
+  compatible: boolean;
+  deliveryType: 'direct_apk' | 'split_apks';
+  fileName: string;
+  fileSize: number;
+  sha256: string;
+  matchedAbi: string;
+  matchedDensity: string;
+  matchedLanguage: string;
+  selectedSplits: string[];
+  requiredModules: string[];
+  sourceArtifactId: string;
+  sourceArtifactSha256: string;
+  extractionEngine: 'server_extract_apks' | 'client_extract_apks';
+  downloadUrl?: string;
+  expiresAt?: number;
+  verification: VerificationReport;
 }
 
 export interface CompatibilityResult {
@@ -168,6 +209,10 @@ export interface CompatibilityResult {
   installMethod: 'direct_apk' | 'split_apks_installer' | 'none';
   explanation: string;
   warnings: string[];
+  missingDeviceFields?: ('androidVersion' | 'abi' | 'screenDensity')[];
+  matchedAbi?: string;
+  matchedDensity?: string;
+  matchedLanguage?: string;
 }
 
 export interface AabAnalysisResult {
@@ -190,6 +235,7 @@ export interface AabAnalysisResult {
   signingInfo: {
     signed: boolean;
     signatureFiles: string[];
+    certificateSha256: string;
     schemeSummary: string;
     keyGuidance: string;
   };
@@ -212,6 +258,9 @@ export interface GeneratedArtifactSummary {
   localCacheKey: string;
   splits: string[];
   signatureStatus: string;
+  signingCertSha256?: string;
+  hasPublicMirror?: boolean;
+  publicChunkCount?: number;
   driveFileId: string;
   drivePath: string;
 }
@@ -229,6 +278,25 @@ export interface DownloadLogDoc {
   sha256: string;
   fileSize: number;
   createdByUid: string;
+  createdAt?: unknown;
+}
+
+export type PublicAnalyticsEventType = 'app_view' | 'install_click' | 'download_success' | 'download_failed';
+
+export interface PublicAnalyticsEventDoc {
+  id: string;
+  eventType: PublicAnalyticsEventType;
+  appId: string;
+  appName: string;
+  appVersion: string;
+  versionCode: number;
+  selectedAbi: string;
+  androidVersion: string;
+  apiLevel: number;
+  deviceModel: string;
+  artifactName: string;
+  sha256: string;
+  fileSize: number;
   createdAt?: unknown;
 }
 

@@ -111,7 +111,7 @@ service cloud.firestore {
           'latestVersionId', 'latestVersionName', 'latestVersionCode', 'latestFileSize',
           'minSdkVersion', 'targetSdkVersion', 'supportedAbis', 'supportedDensities',
           'supportedLanguages', 'permissions', 'requiredFeatures', 'downloadCount',
-          'signingSummary', 'createdByUid', 'createdAt', 'updatedAt'
+          'signingSummary', 'signingCertSha256', 'createdByUid', 'createdAt', 'updatedAt'
         ])
         && isBoundedString(data.name, 1, 120)
         && isBoundedString(data.slug, 1, 120)
@@ -139,6 +139,7 @@ service cloud.firestore {
         && isBoundedStringList(data.requiredFeatures, 30)
         && data.downloadCount is number && data.downloadCount >= 0
         && isBoundedString(data.signingSummary, 0, 240)
+        && (!('signingCertSha256' in data) || isBoundedString(data.signingCertSha256, 0, 64))
         && isValidId(data.createdByUid)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -159,7 +160,7 @@ service cloud.firestore {
           'originalAabDriveFileId', 'originalAabDrivePath', 'originalAabSha256',
           'originalAabSize', 'supportedAbis', 'nativeLibraries', 'screenDensities',
           'languages', 'permissions', 'requiredFeatures', 'dynamicFeatureModules',
-          'signingSummary', 'createdByUid', 'createdAt', 'updatedAt'
+          'signingSummary', 'signingCertSha256', 'createdByUid', 'createdAt', 'updatedAt'
         ])
         && data.appId == appId
         && isBoundedString(data.versionName, 1, 64)
@@ -183,6 +184,7 @@ service cloud.firestore {
         && isBoundedStringList(data.requiredFeatures, 30)
         && isBoundedStringList(data.dynamicFeatureModules, 20)
         && isBoundedString(data.signingSummary, 0, 300)
+        && (!('signingCertSha256' in data) || isBoundedString(data.signingCertSha256, 0, 64))
         && isValidId(data.createdByUid)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -199,14 +201,15 @@ service cloud.firestore {
           'appId', 'versionId', 'versionName', 'versionCode', 'artifactType', 'abi',
           'densities', 'languages', 'minSdkVersion', 'targetSdkVersion', 'fileName',
           'fileSize', 'sha256', 'driveFileId', 'drivePath', 'localCacheKey', 'splits',
-          'signatureStatus', 'createdByUid', 'createdAt'
+          'signatureStatus', 'signingCertSha256', 'hasPublicMirror', 'publicChunkCount',
+          'createdByUid', 'createdAt'
         ])
         && data.appId == appId
         && isValidId(data.versionId)
         && isBoundedString(data.versionName, 1, 64)
         && data.versionCode is number && data.versionCode >= 1
-        && data.artifactType in ['universal_apk', 'abi_apks', 'split_apk']
-        && data.abi in ['universal', 'arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86']
+        && data.artifactType in ['master_apks', 'universal_apk', 'abi_apks', 'split_apk']
+        && data.abi in ['universal', 'master', 'arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86']
         && isBoundedStringList(data.densities, 10)
         && isBoundedStringList(data.languages, 40)
         && data.minSdkVersion is number && data.minSdkVersion >= 1 && data.minSdkVersion <= 60
@@ -218,8 +221,30 @@ service cloud.firestore {
         && isBoundedString(data.driveFileId, 0, 128)
         && isBoundedString(data.drivePath, 0, 300)
         && isBoundedString(data.localCacheKey, 0, 128)
-        && isBoundedStringList(data.splits, 25)
+        && isBoundedStringList(data.splits, 60)
         && isBoundedString(data.signatureStatus, 0, 180)
+        && (!('signingCertSha256' in data) || isBoundedString(data.signingCertSha256, 0, 64))
+        && (!('hasPublicMirror' in data) || data.hasPublicMirror is bool)
+        && (!('publicChunkCount' in data) || (data.publicChunkCount is number && data.publicChunkCount >= 0 && data.publicChunkCount <= 30))
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidArtifactChunk(data, appId) {
+      return data.keys().hasAll([
+          'appId', 'artifactSha256', 'chunkIndex', 'totalChunks', 'dataBase64',
+          'createdByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'appId', 'artifactSha256', 'chunkIndex', 'totalChunks', 'dataBase64',
+          'createdByUid', 'createdAt'
+        ])
+        && data.appId == appId
+        && isBoundedString(data.artifactSha256, 64, 64)
+        && data.artifactSha256.matches('^[a-f0-9]{64}$')
+        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex < 30
+        && data.totalChunks is number && data.totalChunks >= 1 && data.totalChunks <= 30
+        && isBoundedString(data.dataBase64, 1, 750000)
         && isValidId(data.createdByUid)
         && data.createdAt is timestamp;
     }
@@ -299,7 +324,7 @@ service cloud.firestore {
         && data.abi in ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86', 'unknown']
         && isBoundedString(data.screenDensity, 1, 32)
         && isBoundedString(data.screenResolution, 1, 32)
-        && data.source in ['detected', 'manual', 'bundletool_spec']
+        && data.source in ['detected', 'client_hints', 'manual', 'bundletool_spec']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -325,6 +350,32 @@ service cloud.firestore {
         && data.fileSize is number && data.fileSize >= 0
         && isValidId(data.createdByUid)
         && data.createdByUid == request.auth.uid
+        && data.createdAt == request.time;
+    }
+
+    function isValidPublicAnalyticsEvent(data) {
+      return data.keys().hasAll([
+          'eventType', 'appId', 'appName', 'appVersion', 'versionCode', 'selectedAbi',
+          'androidVersion', 'apiLevel', 'deviceModel', 'artifactName', 'sha256',
+          'fileSize', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'eventType', 'appId', 'appName', 'appVersion', 'versionCode', 'selectedAbi',
+          'androidVersion', 'apiLevel', 'deviceModel', 'artifactName', 'sha256',
+          'fileSize', 'createdAt'
+        ])
+        && data.eventType in ['app_view', 'install_click', 'download_success', 'download_failed']
+        && isValidId(data.appId)
+        && isBoundedString(data.appName, 1, 120)
+        && isBoundedString(data.appVersion, 0, 64)
+        && data.versionCode is number && data.versionCode >= 0
+        && isBoundedString(data.selectedAbi, 0, 32)
+        && isBoundedString(data.androidVersion, 0, 32)
+        && data.apiLevel is number && data.apiLevel >= 0 && data.apiLevel <= 60
+        && isBoundedString(data.deviceModel, 0, 100)
+        && isBoundedString(data.artifactName, 0, 180)
+        && isBoundedString(data.sha256, 0, 64)
+        && data.fileSize is number && data.fileSize >= 0
         && data.createdAt == request.time;
     }
 
@@ -422,7 +473,7 @@ service cloud.firestore {
             'latestVersionId', 'latestVersionName', 'latestVersionCode', 'latestFileSize',
             'minSdkVersion', 'targetSdkVersion', 'supportedAbis', 'supportedDensities',
             'supportedLanguages', 'permissions', 'requiredFeatures', 'downloadCount',
-            'signingSummary', 'updatedAt'
+            'signingSummary', 'signingCertSha256', 'updatedAt'
           ]))
           || (
             isVerifiedUser()
@@ -495,6 +546,29 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['driveFileId', 'drivePath', 'signatureStatus'])
           && isAdmin();
         allow delete: if isValidId(appId) && isValidId(artifactId) && isAdmin();
+      }
+
+      // Master Gate Subcollection: Public Generated APK Chunks (Published Apps Only; Never Original AABs)
+      match /artifact_chunks/{chunkId} {
+        allow get: if isValidId(appId) && isValidId(chunkId) && (
+          isAdmin()
+          || get(/databases/$(database)/documents/applications/$(appId)).data.published == true
+        );
+        allow list: if isValidId(appId) && (
+          isAdmin()
+          || (
+            resource.data.appId == appId
+            && get(/databases/$(database)/documents/applications/$(appId)).data.published == true
+          )
+        );
+        allow create: if isValidId(appId) && isValidId(chunkId)
+          && isValidArtifactChunk(incoming(), appId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/applications/$(appId))
+          && isAdmin();
+        allow update: if false;
+        allow delete: if isValidId(appId) && isValidId(chunkId) && isAdmin();
       }
     }
 
@@ -573,6 +647,17 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/applications/$(incoming().appId));
       allow update: if false;
       allow delete: if isValidId(logId) && isAdmin();
+    }
+
+    // Public Marketplace Analytics Events (Anonymous Write-Only for Published Apps, Admin Read)
+    match /public_analytics/{eventId} {
+      allow get: if isValidId(eventId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(eventId)
+        && isValidPublicAnalyticsEvent(incoming())
+        && get(/databases/$(database)/documents/applications/$(incoming().appId)).data.published == true;
+      allow update: if false;
+      allow delete: if isValidId(eventId) && isAdmin();
     }
 
     // Immutable Admin Audit Logs

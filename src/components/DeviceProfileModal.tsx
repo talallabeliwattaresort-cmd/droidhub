@@ -1,7 +1,12 @@
 import React, { useState } from 'react';
 import { Check, Cpu, FileJson, Save, Smartphone, Upload, X } from 'lucide-react';
 import type { User } from 'firebase/auth';
-import { DEVICE_PRESETS, detectVisitorDevice, parseBundletoolDeviceSpecClient } from '../lib/deviceDetector.ts';
+import {
+  DEVICE_PRESETS,
+  detectVisitorDeviceWithClientHints,
+  getMissingDeviceFields,
+  parseBundletoolDeviceSpecClient,
+} from '../lib/deviceDetector.ts';
 import { saveUserDeviceProfile } from '../lib/firestoreStore.ts';
 import { sdkToAndroidLabel, type AndroidAbi, type DeviceProfile } from '../types/droidhub.ts';
 
@@ -24,6 +29,13 @@ const ABI_OPTIONS: { value: AndroidAbi; label: string }[] = [
   { value: 'unknown', label: 'Unknown (use Universal APK fallback)' },
 ];
 const DENSITY_OPTIONS = ['ldpi', 'mdpi', 'hdpi', 'xhdpi', 'xxhdpi', 'xxxhdpi'];
+const LOCALE_OPTIONS = [
+  { value: 'en-US', label: 'English (en-US)' },
+  { value: 'es-ES', label: 'Español (es-ES)' },
+  { value: 'de-DE', label: 'Deutsch (de-DE)' },
+  { value: 'fr-FR', label: 'Français (fr-FR)' },
+  { value: 'ja-JP', label: '日本語 (ja-JP)' },
+];
 
 export function DeviceProfileModal({
   open,
@@ -38,10 +50,11 @@ export function DeviceProfileModal({
   const [deviceName, setDeviceName] = useState(device.deviceName);
   const [manufacturer, setManufacturer] = useState(device.manufacturer);
   const [model, setModel] = useState(device.model);
-  const [apiLevel, setApiLevel] = useState(device.apiLevel || 34);
+  const [apiLevel, setApiLevel] = useState(device.apiLevel || 35);
   const [abi, setAbi] = useState<AndroidAbi>(device.abi === 'unknown' ? 'arm64-v8a' : device.abi);
   const [screenDensity, setScreenDensity] = useState(device.screenDensity || 'xxhdpi');
   const [screenResolution, setScreenResolution] = useState(device.screenResolution || '1080x2400');
+  const [locale, setLocale] = useState(device.locale || 'en-US');
 
   const [specJson, setSpecJson] = useState(
     JSON.stringify(
@@ -76,10 +89,12 @@ export function DeviceProfileModal({
       screenDensity,
       screenResolution: screenResolution.trim() || '1080x2400',
       browserInfo: 'User-confirmed device profile',
-      locale: navigator.language || 'en-US',
+      locale: locale || 'en-US',
+      hardwareFeatures: device.hardwareFeatures || ['android.hardware.touchscreen'],
       source: 'manual',
       confidence: abi === 'unknown' ? 'partial' : 'high',
     };
+    customProfile.missingFields = getMissingDeviceFields(customProfile);
 
     if (persistToAccount && user) {
       setBusy(true);
@@ -135,15 +150,17 @@ export function DeviceProfileModal({
       aria-modal="true"
       aria-labelledby="device-modal-title"
     >
-      <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 shadow-2xl">
-        <div className="flex items-center justify-between px-6 py-5 border-b border-slate-200 dark:border-slate-800">
+      <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-[28px] dh-glass-card">
+        <div className="flex items-center justify-between px-6 py-5 border-b border-[#E6EAF8] dark:border-indigo-950/70">
           <div className="flex items-center gap-3">
-            <Smartphone className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
+            <span className="w-9 h-9 rounded-xl bg-[#ECE7FF] dark:bg-[#272252] text-[#6D5CE7] dark:text-[#A699FF] flex items-center justify-center shrink-0">
+              <Smartphone className="w-5 h-5" />
+            </span>
             <div>
-              <h2 id="device-modal-title" className="text-base font-display font-bold text-slate-900 dark:text-slate-100">
+              <h2 id="device-modal-title" className="text-base font-display font-extrabold text-[#14192E] dark:text-white">
                 Android Device Compatibility Profile
               </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
+              <p className="text-xs text-[#636C87] dark:text-[#98A3C7]">
                 Browsers limit CPU ABI reporting. Confirm your Android specs for exact APK matching.
               </p>
             </div>
@@ -151,7 +168,7 @@ export function DeviceProfileModal({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+            className="p-1.5 rounded-full text-[#7C86A6] hover:text-[#14192E] dark:hover:text-white hover:bg-[#ECEFFC] dark:hover:bg-[#1D2445] transition-colors"
             aria-label="Close"
           >
             <X className="w-5 h-5" />
@@ -159,20 +176,22 @@ export function DeviceProfileModal({
         </div>
 
         {/* Active Profile Summary */}
-        <div className="px-6 py-4 bg-slate-50 dark:bg-[#0D131F] border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-xs text-slate-600 dark:text-slate-300 space-y-0.5">
-            <div className="font-semibold text-slate-900 dark:text-slate-100">{device.deviceName}</div>
-            <div className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              OS: {device.isAndroid ? `Android ${device.androidVersion} (API ${device.apiLevel || '?'})` : 'Non-Android'} · ABI: {device.abi} · Density: {device.screenDensity}
+        <div className="px-6 py-4 bg-[#F4F6FD] dark:bg-[#0F1429] border-b border-[#E6EAF8] dark:border-indigo-950/70 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs text-[#5C6580] dark:text-[#A3ADD0] space-y-0.5">
+            <div className="font-bold text-[#14192E] dark:text-white">{device.deviceName}</div>
+            <div className="font-mono tabular-nums text-[#6E7796] dark:text-[#8E99BF]">
+              OS: {device.isAndroid ? `Android ${device.androidVersion} (API ${device.apiLevel || '?'})` : 'Non-Android'} · ABI: {device.abi} · Density: {device.screenDensity} · Lang: {device.locale}
             </div>
           </div>
           <button
             type="button"
             onClick={() => {
-              onSelectDevice(detectVisitorDevice());
-              setStatusMessage('Reset to browser auto-detection.');
+              void detectVisitorDeviceWithClientHints().then((detected) => {
+                onSelectDevice(detected);
+                setStatusMessage('Reset to browser + Client Hints auto-detection.');
+              });
             }}
-            className="text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
+            className="text-xs font-semibold text-[#6D5CE7] dark:text-[#A699FF] hover:underline whitespace-nowrap cursor-pointer"
           >
             Reset to Auto-Detect
           </button>
@@ -180,14 +199,14 @@ export function DeviceProfileModal({
 
         {/* Mode Tabs */}
         <div className="px-6 pt-5">
-          <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+          <div className="inline-flex items-center gap-1 p-1 rounded-full bg-[#ECEFFC] dark:bg-[#131932] border border-[#DCE1F4] dark:border-indigo-950/70">
             <button
               type="button"
               onClick={() => setTab('presets')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-full transition-colors whitespace-nowrap cursor-pointer ${
                 tab === 'presets'
-                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  ? 'bg-white dark:bg-[#6D5CE7] text-[#14192E] dark:text-white shadow-xs'
+                  : 'text-[#5C6580] dark:text-[#9AA4C4] hover:text-[#14192E] dark:hover:text-white'
               }`}
             >
               Device Presets
@@ -195,10 +214,10 @@ export function DeviceProfileModal({
             <button
               type="button"
               onClick={() => setTab('custom')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-full transition-colors whitespace-nowrap cursor-pointer ${
                 tab === 'custom'
-                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  ? 'bg-white dark:bg-[#6D5CE7] text-[#14192E] dark:text-white shadow-xs'
+                  : 'text-[#5C6580] dark:text-[#9AA4C4] hover:text-[#14192E] dark:hover:text-white'
               }`}
             >
               Manual Specs
@@ -206,10 +225,10 @@ export function DeviceProfileModal({
             <button
               type="button"
               onClick={() => setTab('spec')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-full transition-colors whitespace-nowrap cursor-pointer ${
                 tab === 'spec'
-                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  ? 'bg-white dark:bg-[#6D5CE7] text-[#14192E] dark:text-white shadow-xs'
+                  : 'text-[#5C6580] dark:text-[#9AA4C4] hover:text-[#14192E] dark:hover:text-white'
               }`}
             >
               Bundletool Spec JSON
@@ -279,20 +298,20 @@ export function DeviceProfileModal({
                           onSelectDevice(preset);
                           onClose();
                         }}
-                        className={`text-left p-4 rounded-lg border transition-colors ${
+                        className={`text-left p-4 rounded-2xl border transition-colors cursor-pointer ${
                           active
-                            ? 'border-emerald-600 dark:border-emerald-500 bg-emerald-50/50 dark:bg-emerald-950/20'
-                            : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                            ? 'border-[#6D5CE7] bg-[#F1EEFF] dark:bg-[#231F4E]'
+                            : 'border-[#E2E7F7] dark:border-indigo-950/70 bg-white/75 dark:bg-[#121730] hover:border-[#B6BEF0] dark:hover:border-indigo-700'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2 mb-1">
-                          <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          <span className="text-sm font-bold text-[#14192E] dark:text-white">
                             {preset.deviceName}
                           </span>
-                          {active && <Check className="w-4 h-4 text-emerald-600 shrink-0" />}
+                          {active && <Check className="w-4 h-4 text-[#6D5CE7] dark:text-[#A699FF] shrink-0" />}
                         </div>
-                        <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          Android {preset.androidVersion} (API {preset.apiLevel}) · {preset.abi} · {preset.screenDensity}
+                        <div className="text-xs font-mono tabular-nums text-[#636C87] dark:text-[#98A3C7]">
+                          Android {preset.androidVersion} (API {preset.apiLevel}) · {preset.abi} · {preset.screenDensity} · {preset.locale}
                         </div>
                       </button>
                     );
@@ -368,7 +387,7 @@ export function DeviceProfileModal({
                 </label>
               </div>
 
-              <div className="grid sm:grid-cols-2 gap-4">
+              <div className="grid sm:grid-cols-3 gap-4">
                 <label className="block space-y-1.5">
                   <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Screen Density</span>
                   <select
@@ -379,6 +398,20 @@ export function DeviceProfileModal({
                     {DENSITY_OPTIONS.map((d) => (
                       <option key={d} value={d}>
                         {d}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Language Split</span>
+                  <select
+                    value={locale}
+                    onChange={(e) => setLocale(e.target.value)}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  >
+                    {LOCALE_OPTIONS.map((loc) => (
+                      <option key={loc.value} value={loc.value}>
+                        {loc.label}
                       </option>
                     ))}
                   </select>
@@ -411,7 +444,7 @@ export function DeviceProfileModal({
                   type="button"
                   disabled={busy}
                   onClick={() => void handleApplyCustom(false)}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors"
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-full bg-[#161B33] dark:bg-[#6D5CE7] text-white hover:bg-[#262E54] dark:hover:bg-[#7E6FF5] transition-colors cursor-pointer"
                 >
                   <Cpu className="w-4 h-4" />
                   Apply Profile
@@ -449,7 +482,7 @@ export function DeviceProfileModal({
                   type="button"
                   disabled={busy}
                   onClick={() => handleParseSpec()}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors disabled:opacity-60"
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-full bg-[#161B33] dark:bg-[#6D5CE7] text-white hover:bg-[#262E54] dark:hover:bg-[#7E6FF5] transition-colors disabled:opacity-60 cursor-pointer"
                 >
                   <FileJson className="w-4 h-4" />
                   {busy ? 'Validating Spec...' : 'Parse & Apply Device Spec'}

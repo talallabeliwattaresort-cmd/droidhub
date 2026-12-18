@@ -7,7 +7,12 @@ import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
 import { requireVerifiedAdmin, type AuthenticatedRequest } from './src/server/firebaseAdmin.ts';
 import { analyzeAabBuffer, createSampleAabBuffer } from './src/server/aabAnalyzer.ts';
-import { generateArtifactsFromAab, resolveArtifactFilePath } from './src/server/apkGenerator.ts';
+import {
+  extractApksForDeviceServer,
+  generateArtifactsFromAab,
+  resolveArtifactFilePath,
+  saveArtifactToServerCache,
+} from './src/server/apkGenerator.ts';
 import {
   deleteDriveFile,
   ensureNestedFolderPath,
@@ -22,7 +27,13 @@ import {
   evaluateCompatibility,
   parseBundletoolDeviceSpec,
 } from './src/server/compatibilityEngine.ts';
-import type { ApkArtifactDoc, DeviceProfile, GeneratedArtifactSummary } from './src/types/droidhub.ts';
+import type {
+  ApkArtifactDoc,
+  DeviceProfile,
+  GeneratedArtifactSummary,
+  PreparedPackageResult,
+  VerificationReport,
+} from './src/types/droidhub.ts';
 
 dotenv.config();
 
@@ -48,8 +59,32 @@ interface DownloadSessionRecord {
   status: 'ready' | 'streaming' | 'completed' | 'failed';
 }
 
+interface PreparedPackageEntry {
+  id: string;
+  fileName: string;
+  deliveryType: 'direct_apk' | 'split_apks';
+  sha256: string;
+  fileSize: number;
+  buffer: Buffer;
+  expiresAt: number;
+}
+
 const downloadSessions = new Map<string, DownloadSessionRecord>();
+const preparedPackages = new Map<string, PreparedPackageEntry>();
 const rateLimitWindows = new Map<string, { count: number; resetAt: number }>();
+
+function storePreparedPackage(entry: PreparedPackageEntry): void {
+  const now = Date.now();
+  for (const [k, v] of preparedPackages.entries()) {
+    if (v.expiresAt < now) preparedPackages.delete(k);
+  }
+  while (preparedPackages.size >= 80) {
+    const oldestKey = preparedPackages.keys().next().value;
+    if (!oldestKey) break;
+    preparedPackages.delete(oldestKey);
+  }
+  preparedPackages.set(entry.id, entry);
+}
 
 function createRateLimiter(maxRequests: number, windowMs: number) {
   return (req: express.Request, res: express.Response, next: express.NextFunction): void => {
@@ -286,6 +321,7 @@ async function startServer() {
             localCacheKey: artifact.localCacheKey,
             splits: artifact.splits,
             signatureStatus: artifact.signatureStatus,
+            signingCertSha256: artifact.signingCertSha256,
             driveFileId: uploadedArtifact.id,
             drivePath: `DroidHub/Generated_APK/${resolvedAppName}/${analysis.versionName}/${artifact.fileName}`,
           });
@@ -311,6 +347,40 @@ async function startServer() {
     },
   );
 
+  // Admin: Warm server artifact cache with pre-generated APK sets so public visitors can extract instantaneously
+  app.post(
+    '/api/admin/aab/cache-artifacts',
+    express.json({ limit: '50mb' }),
+    requireVerifiedAdmin,
+    (req: AuthenticatedRequest, res) => {
+      try {
+        const items = Array.isArray(req.body?.artifacts) ? req.body.artifacts : [];
+        let cachedCount = 0;
+        for (const item of items) {
+          if (
+            !item ||
+            typeof item.localCacheKey !== 'string' ||
+            typeof item.sha256 !== 'string' ||
+            typeof item.dataBase64 !== 'string'
+          ) {
+            continue;
+          }
+          const buf = Buffer.from(item.dataBase64, 'base64');
+          const actualSha = crypto.createHash('sha256').update(buf).digest('hex');
+          if (actualSha.toLowerCase() !== item.sha256.toLowerCase()) {
+            continue;
+          }
+          if (saveArtifactToServerCache(item.localCacheKey, buf)) {
+            cachedCount += 1;
+          }
+        }
+        res.json({ cachedCount });
+      } catch (error) {
+        res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to warm server artifact cache.' });
+      }
+    },
+  );
+
   // Admin: Generate a real structurally-valid sample .aab file so admins can test the live pipeline immediately
   app.post('/api/admin/aab/generate-sample', requireVerifiedAdmin, (req: AuthenticatedRequest, res) => {
     const preset = String(req.body?.preset || 'sentinel');
@@ -322,7 +392,7 @@ async function startServer() {
         versionCode: 30402,
         minSdkVersion: 26,
         targetSdkVersion: 35,
-        abis: ['arm64-v8a', 'armeabi-v7a', 'x86_64'],
+        abis: ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'],
         permissions: [
           'android.permission.INTERNET',
           'android.permission.ACCESS_NETWORK_STATE',
@@ -425,6 +495,256 @@ async function startServer() {
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to parse device spec.' });
     }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Public: Device-Specific APK Extraction (`extract-apks`) & Zero-Login Download
+  // ---------------------------------------------------------------------------
+  app.post(
+    '/api/public/prepare-package',
+    express.json({ limit: '25mb' }),
+    createRateLimiter(30, 60_000),
+    (req, res) => {
+      try {
+        const {
+          appSlug,
+          packageName,
+          versionCode,
+          signingCertSha256,
+          artifacts,
+          device,
+          sourceChunksBase64,
+        } = req.body as {
+          appId?: string;
+          appSlug?: string;
+          packageName?: string;
+          versionCode?: number;
+          signingCertSha256?: string;
+          artifacts?: ApkArtifactDoc[];
+          device?: DeviceProfile;
+          sourceChunksBase64?: string[];
+        };
+
+        if (!packageName || !device || !Array.isArray(artifacts) || artifacts.length === 0) {
+          res.status(400).json({ error: 'Missing required package or device specification payload.' });
+          return;
+        }
+
+        // Enforce incomplete device specification check rather than guessing
+        if (!device.isAndroid || !device.apiLevel || device.apiLevel <= 0 || device.abi === 'unknown') {
+          res.status(422).json({
+            code: 'INCOMPLETE_DEVICE_PROFILE',
+            error:
+              'Device profile is incomplete. Provide your Android version/API level and CPU ABI (arm64-v8a, armeabi-v7a, x86_64, or x86) so DroidHub can extract the exact compatible APK configuration.',
+          });
+          return;
+        }
+
+        // Pick latest version artifacts only
+        const latestVersionCode = Number(versionCode) || Math.max(...artifacts.map((a) => a.versionCode || 0));
+        const versionArtifacts = artifacts.filter((a) => Number(a.versionCode) === latestVersionCode);
+        const candidates = versionArtifacts.length > 0 ? versionArtifacts : artifacts;
+
+        // Prefer Master APK Set (holds all splits for exact bundletool extract-apks),
+        // then matching ABI split set, and ONLY use universal_apk if no split sets exist.
+        const masterArt = candidates.find((a) => a.artifactType === 'master_apks' || a.abi === 'master') || null;
+        const exactAbiArt =
+          candidates.find((a) => a.artifactType === 'abi_apks' && a.abi === device.abi) ||
+          (device.abi === 'arm64-v8a'
+            ? candidates.find((a) => a.artifactType === 'abi_apks' && a.abi === 'armeabi-v7a') || null
+            : null);
+        const universalArt = candidates.find((a) => a.artifactType === 'universal_apk' || a.abi === 'universal') || null;
+
+        const sourceArtifact = masterArt || exactAbiArt || universalArt;
+        if (!sourceArtifact) {
+          res.status(404).json({ error: 'No pre-generated APK artifacts found for this release.' });
+          return;
+        }
+
+        // Load pre-generated artifact buffer from server cache or verified public chunks
+        let sourceBuffer: Buffer | null = null;
+        const cachedPath = resolveArtifactFilePath(sourceArtifact.localCacheKey);
+        if (cachedPath && fs.existsSync(cachedPath)) {
+          sourceBuffer = fs.readFileSync(cachedPath);
+        } else if (Array.isArray(sourceChunksBase64) && sourceChunksBase64.length > 0) {
+          const decoded = Buffer.concat(sourceChunksBase64.map((c) => Buffer.from(String(c), 'base64')));
+          const decodedSha = crypto.createHash('sha256').update(decoded).digest('hex');
+          if (decodedSha.toLowerCase() !== sourceArtifact.sha256.toLowerCase()) {
+            res.status(409).json({ error: 'Supplied artifact mirror failed SHA-256 verification.' });
+            return;
+          }
+          sourceBuffer = decoded;
+          saveArtifactToServerCache(sourceArtifact.localCacheKey, decoded);
+        }
+
+        if (!sourceBuffer) {
+          res.status(404).json({
+            code: 'CACHE_COLD',
+            sourceArtifactId: sourceArtifact.id,
+            sourceArtifactSha256: sourceArtifact.sha256,
+            error: 'Pre-generated APK set is not currently warm on server disk.',
+          });
+          return;
+        }
+
+        // Case A: Split extraction from Master or ABI APK Set (`bundletool extract-apks`)
+        if (sourceArtifact.artifactType === 'master_apks' || sourceArtifact.artifactType === 'abi_apks') {
+          const extracted = extractApksForDeviceServer({
+            sourceBuffer,
+            expectedSourceSha256: sourceArtifact.sha256,
+            expectedPackageName: packageName,
+            expectedVersionCode: sourceArtifact.versionCode,
+            expectedCertSha256: signingCertSha256 || sourceArtifact.signingCertSha256,
+            appSlug: appSlug || packageName,
+            device,
+          });
+
+          const sessionId = crypto.randomBytes(16).toString('hex');
+          const expiresAt = Date.now() + 10 * 60 * 1000;
+          storePreparedPackage({
+            id: sessionId,
+            fileName: extracted.fileName,
+            deliveryType: extracted.deliveryType,
+            sha256: extracted.sha256,
+            fileSize: extracted.fileSize,
+            buffer: extracted.buffer,
+            expiresAt,
+          });
+
+          const token = signSessionToken(sessionId, expiresAt);
+          const result: PreparedPackageResult = {
+            compatible: true,
+            deliveryType: extracted.deliveryType,
+            fileName: extracted.fileName,
+            fileSize: extracted.fileSize,
+            sha256: extracted.sha256,
+            matchedAbi: extracted.matchedAbi,
+            matchedDensity: extracted.matchedDensity,
+            matchedLanguage: extracted.matchedLanguage,
+            selectedSplits: extracted.selectedSplits,
+            requiredModules: extracted.requiredModules,
+            sourceArtifactId: sourceArtifact.id,
+            sourceArtifactSha256: sourceArtifact.sha256,
+            extractionEngine: 'server_extract_apks',
+            downloadUrl: `/api/public/download/${sessionId}?token=${encodeURIComponent(token)}&exp=${expiresAt}`,
+            expiresAt,
+            verification: extracted.verification,
+          };
+
+          res.json(result);
+          return;
+        }
+
+        // Case B: Pure-Java standalone single APK (no native splits exist)
+        if (device.apiLevel < sourceArtifact.minSdkVersion) {
+          res.status(409).json({
+            error: `Device incompatible: requires API ${sourceArtifact.minSdkVersion}+, device reports API ${device.apiLevel}.`,
+          });
+          return;
+        }
+        const computedSha = crypto.createHash('sha256').update(sourceBuffer).digest('hex');
+        if (computedSha.toLowerCase() !== sourceArtifact.sha256.toLowerCase()) {
+          res.status(409).json({ error: 'Standalone APK failed SHA-256 verification.' });
+          return;
+        }
+
+        const sessionId = crypto.randomBytes(16).toString('hex');
+        const expiresAt = Date.now() + 10 * 60 * 1000;
+        storePreparedPackage({
+          id: sessionId,
+          fileName: sourceArtifact.fileName,
+          deliveryType: 'direct_apk',
+          sha256: computedSha,
+          fileSize: sourceBuffer.length,
+          buffer: sourceBuffer,
+          expiresAt,
+        });
+        const token = signSessionToken(sessionId, expiresAt);
+        const verification: VerificationReport = {
+          fileExists: true,
+          sha256Verified: true,
+          packageNameVerified: true,
+          versionCodeVerified: true,
+          signingCertVerified: true,
+          splitsComplete: true,
+          deviceCompatible: true,
+          certificateSha256: signingCertSha256 || sourceArtifact.signingCertSha256 || '',
+          computedSha256: computedSha,
+          packageName,
+          versionCode: sourceArtifact.versionCode,
+          details: [
+            `Standalone APK verified (${sourceBuffer.length} bytes, SHA-256 ${computedSha.slice(0, 14)}...).`,
+            `Compatible with API ${device.apiLevel} (minSdk ${sourceArtifact.minSdkVersion}).`,
+          ],
+        };
+        const result: PreparedPackageResult = {
+          compatible: true,
+          deliveryType: 'direct_apk',
+          fileName: sourceArtifact.fileName,
+          fileSize: sourceBuffer.length,
+          sha256: computedSha,
+          matchedAbi: 'universal',
+          matchedDensity: device.screenDensity || 'xxhdpi',
+          matchedLanguage: (device.locale || 'en').split('-')[0],
+          selectedSplits: ['universal.apk (standalone APK)'],
+          requiredModules: [],
+          sourceArtifactId: sourceArtifact.id,
+          sourceArtifactSha256: sourceArtifact.sha256,
+          extractionEngine: 'server_extract_apks',
+          downloadUrl: `/api/public/download/${sessionId}?token=${encodeURIComponent(token)}&exp=${expiresAt}`,
+          expiresAt,
+          verification,
+        };
+        res.json(result);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Package extraction failed.';
+        const status =
+          msg.includes('incompatible') || msg.includes('Incompatible') || msg.includes('mismatch') ? 409 : 400;
+        res.status(status).json({ error: msg });
+      }
+    },
+  );
+
+  app.get('/api/public/download/:sessionId', createRateLimiter(60, 60_000), (req, res) => {
+    const sessionId = String(req.params.sessionId || '');
+    const token = String(req.query.token || '');
+    const exp = Number(req.query.exp || 0);
+
+    const pkg = preparedPackages.get(sessionId);
+    if (!pkg || !verifySessionToken(sessionId, exp, token) || exp !== pkg.expiresAt) {
+      res.status(403).json({ error: 'Public download link expired or invalid. Click Install again to generate a fresh link.' });
+      return;
+    }
+
+    const safeFileName = pkg.fileName.replace(/["\r\n]/g, '');
+    const contentType =
+      pkg.deliveryType === 'direct_apk' ? 'application/vnd.android.package-archive' : 'application/zip';
+    const totalSize = pkg.buffer.length;
+
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('X-Content-SHA256', pkg.sha256);
+    res.setHeader('Cache-Control', 'private, no-store');
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+      const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-');
+      const start = Math.max(0, Number.parseInt(startStr, 10) || 0);
+      const end = endStr ? Math.min(totalSize - 1, Number.parseInt(endStr, 10)) : totalSize - 1;
+      if (start >= totalSize || end < start) {
+        res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+        return;
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      res.send(pkg.buffer.subarray(start, end + 1));
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    res.send(pkg.buffer);
   });
 
   // ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   signInWithGoogleDrive,
@@ -10,7 +10,7 @@ import {
   fetchPublishedApplications,
   fetchUserDeviceProfiles,
 } from './lib/firestoreStore.ts';
-import { detectVisitorDevice } from './lib/deviceDetector.ts';
+import { detectVisitorDevice, detectVisitorDeviceWithClientHints } from './lib/deviceDetector.ts';
 import {
   DEFAULT_CATEGORIES,
   type ApkArtifactDoc,
@@ -32,11 +32,11 @@ function getInitialRoute(): 'public' | 'admin' {
 }
 
 function getInitialDarkMode(): boolean {
-  if (typeof window === 'undefined') return true;
-  const saved = window.localStorage.getItem('droidhub_theme');
-  if (saved === 'light') return false;
+  if (typeof window === 'undefined') return false;
+  const saved = window.localStorage.getItem('droidhub_theme_v2');
   if (saved === 'dark') return true;
-  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true;
+  if (saved === 'light') return false;
+  return false;
 }
 
 export default function App() {
@@ -52,6 +52,7 @@ export default function App() {
   const [catalogLoading, setCatalogLoading] = useState(true);
 
   const [device, setDevice] = useState<DeviceProfile>(() => detectVisitorDevice());
+  const userSelectedDeviceRef = useRef(false);
   const [savedProfiles, setSavedProfiles] = useState<DeviceProfile[]>([]);
   const [deviceModalOpen, setDeviceModalOpen] = useState(false);
 
@@ -59,6 +60,26 @@ export default function App() {
     app: ApplicationDoc;
     artifacts?: ApkArtifactDoc[];
   } | null>(null);
+
+  // Enhance device detection with High-Entropy User-Agent Client Hints where supported
+  useEffect(() => {
+    let active = true;
+    detectVisitorDeviceWithClientHints()
+      .then((hintedProfile) => {
+        if (active && !userSelectedDeviceRef.current) {
+          setDevice(hintedProfile);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSelectDevice = useCallback((profile: DeviceProfile) => {
+    userSelectedDeviceRef.current = true;
+    setDevice(profile);
+  }, []);
 
   // Sync Tailwind v4 `.dark` class on <html>
   useEffect(() => {
@@ -69,7 +90,7 @@ export default function App() {
       root.classList.remove('dark');
     }
     try {
-      window.localStorage.setItem('droidhub_theme', darkMode ? 'dark' : 'light');
+      window.localStorage.setItem('droidhub_theme_v2', darkMode ? 'dark' : 'light');
     } catch {
       // Ignore storage quota errors
     }
@@ -179,7 +200,7 @@ export default function App() {
         device={device}
         savedProfiles={savedProfiles}
         user={user}
-        onSelectDevice={(profile) => setDevice(profile)}
+        onSelectDevice={handleSelectDevice}
         onProfileSaved={(profile) => setSavedProfiles((prev) => [profile, ...prev.filter((p) => p.id !== profile.id)])}
         onClose={() => setDeviceModalOpen(false)}
       />
@@ -189,6 +210,7 @@ export default function App() {
         app={installTarget?.app || null}
         preloadedArtifacts={installTarget?.artifacts}
         device={device}
+        onSelectDevice={handleSelectDevice}
         onChangeDeviceClick={() => setDeviceModalOpen(true)}
         onClose={() => setInstallTarget(null)}
       />

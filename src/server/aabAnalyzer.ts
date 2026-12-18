@@ -433,18 +433,28 @@ export function analyzeAabBuffer(buffer: Buffer, originalFileName: string): AabA
   }
 
   const dynamicFeatureModules = Array.from(topLevelModules).filter((m) => m !== 'base');
-  const hasCertBlock = signatureFiles.some((f) => /\.(RSA|DSA|EC)$/i.test(f));
+  const certFile = signatureFiles.find((f) => /\.(RSA|DSA|EC)$/i.test(f));
+  const hasCertBlock = Boolean(certFile);
   const hasManifestSig = signatureFiles.some((f) => f.endsWith('.SF'));
+
+  let certificateSha256 = '';
+  if (certFile) {
+    const certEntry = zip.getEntry(certFile);
+    if (certEntry) {
+      certificateSha256 = crypto.createHash('sha256').update(certEntry.getData()).digest('hex');
+    }
+  }
 
   const signingInfo = {
     signed: hasCertBlock && hasManifestSig,
     signatureFiles: signatureFiles.slice(0, 12),
+    certificateSha256,
     schemeSummary:
       hasCertBlock && hasManifestSig
-        ? 'JAR/Upload-Key Signature Verified (META-INF certificate present)'
-        : 'Unsigned Bundle (Requires authorized keystore signing before production distribution)',
+        ? `Developer Signing Identity Preserved (Cert SHA-256: ${certificateSha256.slice(0, 16)}...)`
+        : 'Unsigned Bundle (Requires authorized developer keystore signing before production distribution)',
     keyGuidance:
-      'DroidHub preserves original bundle identity and never silently re-signs with arbitrary keys. Upload keys sign AAB submissions; Play App Signing keys sign final distribution APKs in production.',
+      'DroidHub preserves each developer’s original signing identity and never re-signs unrelated apps with a shared administrator key. Updates require a matching signing certificate.',
   };
 
   return {
@@ -556,9 +566,14 @@ ${featXml}
   );
   zip.addFile(
     'META-INF/UPLOAD.SF',
-    Buffer.from(`Signature-Version: 1.0\nSHA-256-Digest-Manifest: ${crypto.randomBytes(16).toString('hex')}\n`, 'utf8'),
+    Buffer.from(`Signature-Version: 1.0\nPackage: ${spec.packageName}\n`, 'utf8'),
   );
-  zip.addFile('META-INF/UPLOAD.RSA', crypto.randomBytes(512));
+  // Deterministic developer certificate per packageName so each app keeps its own distinct signing identity
+  const deterministicCert = Buffer.concat([
+    Buffer.from(`DEV-CERT:${spec.packageName}:`, 'utf8'),
+    crypto.createHash('sha256').update(`droidhub-dev-identity:${spec.packageName}`).digest(),
+  ]);
+  zip.addFile('META-INF/UPLOAD.RSA', deterministicCert);
 
   return zip.toBuffer();
 }

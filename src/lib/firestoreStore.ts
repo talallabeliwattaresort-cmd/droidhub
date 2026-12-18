@@ -28,7 +28,14 @@ import {
   type GeneratedArtifactSummary,
   type GoogleDriveFileDoc,
   type PlatformSettingsDoc,
+  type PublicAnalyticsEventDoc,
+  type PublicAnalyticsEventType,
 } from '../types/droidhub.ts';
+import {
+  decodeBase64ChunksToBytes,
+  encodeBytesToBase64Chunks,
+  sha256Hex,
+} from './aabClientProcessor.ts';
 
 function sanitizeId(raw: string): string {
   const clean = raw
@@ -272,6 +279,8 @@ export async function saveProcessedReleaseToFirestore(params: {
     sha256: string;
   };
   artifacts: GeneratedArtifactSummary[];
+  /** Optional map of sha256 -> pre-generated APK set bytes (ONLY generated APK sets, never original .aab) for zero-login public extraction mirror */
+  artifactBlobs?: Map<string, Uint8Array>;
 }): Promise<{ appId: string; versionId: string }> {
   const user = auth.currentUser;
   if (!user) throw new Error('Administrator sign-in required.');
@@ -310,6 +319,7 @@ export async function saveProcessedReleaseToFirestore(params: {
         permissions: params.analysis.permissions.slice(0, 50),
         requiredFeatures: params.analysis.requiredFeatures.slice(0, 30),
         signingSummary: params.analysis.signingInfo.schemeSummary.slice(0, 240),
+        signingCertSha256: (params.analysis.signingInfo.certificateSha256 || '').slice(0, 64),
         updatedAt: serverTimestamp(),
       });
     } else {
@@ -338,6 +348,7 @@ export async function saveProcessedReleaseToFirestore(params: {
         requiredFeatures: params.analysis.requiredFeatures.slice(0, 30),
         downloadCount: 0,
         signingSummary: params.analysis.signingInfo.schemeSummary.slice(0, 240),
+        signingCertSha256: (params.analysis.signingInfo.certificateSha256 || '').slice(0, 64),
         createdByUid: user.uid,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -373,6 +384,7 @@ export async function saveProcessedReleaseToFirestore(params: {
       requiredFeatures: params.analysis.requiredFeatures.slice(0, 30),
       dynamicFeatureModules: params.analysis.dynamicFeatureModules.slice(0, 20),
       signingSummary: params.analysis.signingInfo.schemeSummary.slice(0, 300),
+      signingCertSha256: (params.analysis.signingInfo.certificateSha256 || '').slice(0, 64),
       createdByUid: user.uid,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -396,8 +408,34 @@ export async function saveProcessedReleaseToFirestore(params: {
       createdAt: serverTimestamp(),
     });
 
+    // Mirror ONLY the Master APK Set (or Universal APK if pure-Java with no master set) into public artifact_chunks
+    // when <= 10 MB so anonymous public visitors can extract & download even without admin login or warm server disk.
+    const hasMasterArtifact = params.artifacts.some((a) => a.artifactType === 'master_apks');
+    const chunksToPersist: Array<{
+      artifactSha256: string;
+      chunks: string[];
+    }> = [];
+
     for (const art of params.artifacts) {
       const artifactId = makeUniqueId(`art_${art.abi}`);
+      const shouldMirror =
+        (art.artifactType === 'master_apks' || (!hasMasterArtifact && art.artifactType === 'universal_apk')) &&
+        params.artifactBlobs?.has(art.sha256);
+
+      let hasPublicMirror = false;
+      let publicChunkCount = 0;
+      if (shouldMirror) {
+        const blobBytes = params.artifactBlobs!.get(art.sha256)!;
+        if (blobBytes.byteLength > 0 && blobBytes.byteLength <= 10 * 1024 * 1024) {
+          const encodedChunks = encodeBytesToBase64Chunks(blobBytes, 480_000);
+          if (encodedChunks.length > 0 && encodedChunks.length <= 24) {
+            hasPublicMirror = true;
+            publicChunkCount = encodedChunks.length;
+            chunksToPersist.push({ artifactSha256: art.sha256, chunks: encodedChunks });
+          }
+        }
+      }
+
       batch.set(doc(db, 'applications', appId, 'artifacts', artifactId), {
         appId,
         versionId,
@@ -415,8 +453,11 @@ export async function saveProcessedReleaseToFirestore(params: {
         driveFileId: art.driveFileId.slice(0, 128),
         drivePath: art.drivePath.slice(0, 300),
         localCacheKey: art.localCacheKey.slice(0, 128),
-        splits: art.splits.slice(0, 25),
+        splits: art.splits.slice(0, 60),
         signatureStatus: art.signatureStatus.slice(0, 180),
+        signingCertSha256: (art.signingCertSha256 || params.analysis.signingInfo.certificateSha256 || '').slice(0, 64),
+        hasPublicMirror,
+        publicChunkCount,
         createdByUid: user.uid,
         createdAt: serverTimestamp(),
       });
@@ -458,6 +499,24 @@ export async function saveProcessedReleaseToFirestore(params: {
     });
 
     await batch.commit();
+
+    // Persist public generated-APK chunks outside the primary metadata batch to stay safely within write limits
+    for (const item of chunksToPersist) {
+      const chunkBatch = writeBatch(db);
+      item.chunks.forEach((b64, idx) => {
+        const chunkDocId = `${item.artifactSha256.slice(0, 24)}_c${idx}`;
+        chunkBatch.set(doc(db, 'applications', appId, 'artifact_chunks', chunkDocId), {
+          appId,
+          artifactSha256: item.artifactSha256,
+          chunkIndex: idx,
+          totalChunks: item.chunks.length,
+          data: b64,
+          createdByUid: user.uid,
+          createdAt: serverTimestamp(),
+        });
+      });
+      await chunkBatch.commit();
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `applications/${appId}/versions/${versionId}`);
   }
@@ -516,18 +575,106 @@ export async function updateApplicationMetadata(
 export async function deleteApplicationRecord(appId: string, appName: string): Promise<void> {
   const path = `applications/${appId}`;
   try {
-    const [versionsSnap, artifactsSnap] = await Promise.all([
+    const [versionsSnap, artifactsSnap, chunksSnap] = await Promise.all([
       getDocs(query(collection(db, 'applications', appId, 'versions'), limit(50))),
       getDocs(query(collection(db, 'applications', appId, 'artifacts'), limit(100))),
+      getDocs(query(collection(db, 'applications', appId, 'artifact_chunks'), limit(100))),
     ]);
     const batch = writeBatch(db);
     versionsSnap.forEach((d) => batch.delete(d.ref));
     artifactsSnap.forEach((d) => batch.delete(d.ref));
+    chunksSnap.forEach((d) => batch.delete(d.ref));
     batch.delete(doc(db, 'applications', appId));
     await batch.commit();
     await createAuditLog('APPLICATION_DELETED', 'application', appId, `Deleted application ${appName} and associated version metadata.`);
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+/**
+ * Fetches and SHA-256-verifies a pre-generated public APK set from Firestore artifact_chunks.
+ * Requires ZERO authentication or admin login for any published application.
+ */
+export async function fetchPublicArtifactBytes(
+  appId: string,
+  artifactSha256: string,
+): Promise<{ bytes: Uint8Array; chunksBase64: string[] } | null> {
+  try {
+    const q = query(
+      collection(db, 'applications', appId, 'artifact_chunks'),
+      where('artifactSha256', '==', artifactSha256),
+      limit(60),
+    );
+    const snap = await getDocs(q);
+    if (snap.empty) return null;
+
+    const rows = snap.docs
+      .map((d) => d.data() as { chunkIndex: number; totalChunks: number; data: string })
+      .sort((a, b) => a.chunkIndex - b.chunkIndex);
+
+    const expectedTotal = rows[0]?.totalChunks || 0;
+    if (expectedTotal <= 0 || rows.length !== expectedTotal) return null;
+
+    const chunksBase64 = rows.map((r) => r.data);
+    const bytes = decodeBase64ChunksToBytes(chunksBase64);
+    const computedSha = await sha256Hex(bytes);
+    if (computedSha.toLowerCase() !== artifactSha256.toLowerCase()) {
+      throw new Error('Public artifact mirror failed SHA-256 verification.');
+    }
+    return { bytes, chunksBase64 };
+  } catch (err) {
+    console.warn('Public artifact chunk fetch skipped/failed:', err);
+    return null;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Public Anonymous Analytics (No Login Required)
+// -----------------------------------------------------------------------------
+export async function recordPublicAnalyticsEvent(params: {
+  eventType: PublicAnalyticsEventType;
+  appId: string;
+  appName: string;
+  appVersion: string;
+  versionCode: number;
+  selectedAbi: string;
+  androidVersion: string;
+  apiLevel: number;
+  deviceModel: string;
+  artifactName?: string;
+  sha256?: string;
+  fileSize?: number;
+}): Promise<void> {
+  const eventId = makeUniqueId('evt');
+  try {
+    await setDoc(doc(db, 'public_analytics', eventId), {
+      eventType: params.eventType,
+      appId: params.appId.slice(0, 128),
+      appName: params.appName.slice(0, 120),
+      appVersion: params.appVersion.slice(0, 64),
+      versionCode: Math.max(0, Math.round(params.versionCode || 0)),
+      selectedAbi: (params.selectedAbi || 'unknown').slice(0, 32),
+      androidVersion: (params.androidVersion || 'unknown').slice(0, 32),
+      apiLevel: Math.max(0, Math.min(60, Math.round(params.apiLevel || 0))),
+      deviceModel: (params.deviceModel || 'Unknown Device').slice(0, 100),
+      artifactName: (params.artifactName || '').slice(0, 180),
+      sha256: (params.sha256 || '').slice(0, 64),
+      fileSize: Math.max(0, Math.round(params.fileSize || 0)),
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // Public analytics must never block browsing or downloads
+  }
+}
+
+export async function fetchPublicAnalyticsAdmin(): Promise<PublicAnalyticsEventDoc[]> {
+  const path = 'public_analytics';
+  try {
+    const snap = await getDocs(query(collection(db, path), orderBy('createdAt', 'desc'), limit(250)));
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PublicAnalyticsEventDoc, 'id'>) }));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
   }
 }
 

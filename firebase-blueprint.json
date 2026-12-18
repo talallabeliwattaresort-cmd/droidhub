@@ -131,8 +131,8 @@
         "versionId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "versionName": { "type": "string", "maxLength": 64 },
         "versionCode": { "type": "number" },
-        "artifactType": { "type": "string", "enum": ["universal_apk", "abi_apks", "split_apk"] },
-        "abi": { "type": "string", "enum": ["universal", "arm64-v8a", "armeabi-v7a", "x86_64", "x86"] },
+        "artifactType": { "type": "string", "enum": ["master_apks", "universal_apk", "abi_apks", "split_apk"] },
+        "abi": { "type": "string", "enum": ["universal", "master", "arm64-v8a", "armeabi-v7a", "x86_64", "x86"] },
         "densities": { "type": "array" },
         "languages": { "type": "array" },
         "minSdkVersion": { "type": "number" },
@@ -145,6 +145,9 @@
         "localCacheKey": { "type": "string", "maxLength": 128 },
         "splits": { "type": "array" },
         "signatureStatus": { "type": "string", "maxLength": 180 },
+        "signingCertSha256": { "type": "string", "maxLength": 64 },
+        "hasPublicMirror": { "type": "boolean" },
+        "publicChunkCount": { "type": "number" },
         "createdByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -268,6 +271,46 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["actorUid", "actorEmail", "action", "targetType", "targetId", "summary", "createdAt"]
+    },
+    "ArtifactChunk": {
+      "title": "ArtifactChunk",
+      "description": "Base64 chunk of a pre-generated public APK set (never original .aab) enabling zero-login device extraction.",
+      "type": "object",
+      "properties": {
+        "appId": { "type": "string", "maxLength": 128 },
+        "artifactSha256": { "type": "string", "maxLength": 64 },
+        "chunkIndex": { "type": "number" },
+        "totalChunks": { "type": "number" },
+        "data": { "type": "string", "maxLength": 750000 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["appId", "artifactSha256", "chunkIndex", "totalChunks", "data", "createdByUid", "createdAt"]
+    },
+    "PublicAnalyticsEvent": {
+      "title": "PublicAnalyticsEvent",
+      "description": "Anonymous public view, install click, and download telemetry event.",
+      "type": "object",
+      "properties": {
+        "eventType": { "type": "string", "enum": ["app_view", "install_click", "download_success", "download_failed"] },
+        "appId": { "type": "string", "maxLength": 128 },
+        "appName": { "type": "string", "maxLength": 120 },
+        "appVersion": { "type": "string", "maxLength": 64 },
+        "versionCode": { "type": "number" },
+        "selectedAbi": { "type": "string", "maxLength": 32 },
+        "androidVersion": { "type": "string", "maxLength": 32 },
+        "apiLevel": { "type": "number" },
+        "deviceModel": { "type": "string", "maxLength": 100 },
+        "artifactName": { "type": "string", "maxLength": 180 },
+        "sha256": { "type": "string", "maxLength": 64 },
+        "fileSize": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "eventType", "appId", "appName", "appVersion", "versionCode",
+        "selectedAbi", "androidVersion", "apiLevel", "deviceModel",
+        "artifactName", "sha256", "fileSize", "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -293,7 +336,11 @@
     },
     "/applications/{appId}/artifacts/{artifactId}": {
       "schema": { "$ref": "#/entities/ApkArtifact" },
-      "description": "Generated APK/APKS artifacts linked to Google Drive file IDs."
+      "description": "Pre-generated APK/APKS artifacts linked to Google Drive file IDs."
+    },
+    "/applications/{appId}/artifact_chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/ArtifactChunk" },
+      "description": "Public read-only chunks of generated APK sets for published apps (never contains original .aab)."
     },
     "/aab_uploads/{uploadId}": {
       "schema": { "$ref": "#/entities/AabUploadJob" },
@@ -310,6 +357,10 @@
     "/download_logs/{logId}": {
       "schema": { "$ref": "#/entities/DownloadLog" },
       "description": "Authenticated download telemetry and integrity logs."
+    },
+    "/public_analytics/{eventId}": {
+      "schema": { "$ref": "#/entities/PublicAnalyticsEvent" },
+      "description": "Anonymous public view, install click, and download outcome analytics."
     },
     "/audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },

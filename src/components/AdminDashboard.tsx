@@ -51,6 +51,7 @@ import {
   fetchDownloadLogsAdmin,
   fetchDriveFilesAdmin,
   fetchDriveSettings,
+  fetchPublicAnalyticsAdmin,
   saveDriveSettings,
   updateApplicationMetadata,
   updateDriveFileSyncStatus,
@@ -64,6 +65,7 @@ import {
   type DownloadLogDoc,
   type GoogleDriveFileDoc,
   type PlatformSettingsDoc,
+  type PublicAnalyticsEventDoc,
 } from '../types/droidhub.ts';
 import { AdminUploadStudio } from './AdminUploadStudio.tsx';
 import { AppIcon } from './AppIcon.tsx';
@@ -128,6 +130,7 @@ export function AdminDashboard({
   const [uploads, setUploads] = useState<AabUploadJobDoc[]>([]);
   const [driveFiles, setDriveFiles] = useState<GoogleDriveFileDoc[]>([]);
   const [downloadLogs, setDownloadLogs] = useState<DownloadLogDoc[]>([]);
+  const [publicAnalytics, setPublicAnalytics] = useState<PublicAnalyticsEventDoc[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogDoc[]>([]);
 
   const [driveQuota, setDriveQuota] = useState<DriveQuotaInfo | null>(null);
@@ -166,13 +169,14 @@ export function AdminDashboard({
     setDriveError(null);
     try {
       await ensureDefaultCategories();
-      const [allApps, cats, settings, uploadJobs, trackedDrive, dlLogs, audits] = await Promise.all([
+      const [allApps, cats, settings, uploadJobs, trackedDrive, dlLogs, pubEvents, audits] = await Promise.all([
         fetchAllApplicationsAdmin(),
         fetchCategories(),
         fetchDriveSettings(),
         fetchAabUploadsAdmin(),
         fetchDriveFilesAdmin(),
         fetchDownloadLogsAdmin(),
+        fetchPublicAnalyticsAdmin().catch(() => []),
         fetchAuditLogsAdmin(),
       ]);
       setApps(allApps);
@@ -181,6 +185,7 @@ export function AdminDashboard({
       setUploads(uploadJobs);
       setDriveFiles(trackedDrive);
       setDownloadLogs(dlLogs);
+      setPublicAnalytics(pubEvents);
       setAuditLogs(audits);
 
       // Fetch real Google Drive quota and folders directly via Google Drive API v3
@@ -343,8 +348,8 @@ export function AdminDashboard({
   // Loading auth state
   if (!authReady) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B0F17]">
-        <div className="text-sm text-slate-500 dark:text-slate-400">Checking administrator session...</div>
+      <div className="min-h-screen flex items-center justify-center bg-[#F3F5FC] dark:bg-[#0A0D1A]">
+        <div className="text-sm text-[#636C87] dark:text-[#98A3C7]">Checking administrator session...</div>
       </div>
     );
   }
@@ -352,12 +357,12 @@ export function AdminDashboard({
   // Mandatory Styled Signed-Out / Re-Auth Connect Screen (Zero Fake Data)
   if (needsAuth) {
     return (
-      <div className="min-h-screen bg-slate-50 dark:bg-[#0B0F17] flex flex-col">
-        <header className="h-16 px-6 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121826] flex items-center justify-between">
+      <div className="min-h-screen bg-[#F3F5FC] dark:bg-[#0A0D1A] flex flex-col">
+        <header className="h-16 px-6 dh-glass-nav flex items-center justify-between">
           <button
             type="button"
             onClick={onBackToMarketplace}
-            className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+            className="inline-flex items-center gap-2 text-sm font-semibold text-[#5C6580] dark:text-[#A3ADD0] hover:text-[#14192E] dark:hover:text-white transition-colors cursor-pointer"
           >
             <ArrowLeft className="w-4 h-4" />
             Back to DroidHub Store
@@ -365,7 +370,7 @@ export function AdminDashboard({
           <button
             type="button"
             onClick={onToggleTheme}
-            className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+            className="p-2 rounded-full bg-white/80 dark:bg-[#181F3D] border border-white/90 dark:border-indigo-900/50 text-[#5C6580] dark:text-[#B9C2E3] cursor-pointer"
             aria-label="Toggle theme"
           >
             {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -373,16 +378,16 @@ export function AdminDashboard({
         </header>
 
         <main className="flex-1 flex items-center justify-center p-6">
-          <div className="max-w-lg w-full rounded-2xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 p-8 space-y-6">
+          <div className="max-w-lg w-full rounded-[28px] dh-glass-card p-8 space-y-6">
             <div className="space-y-2">
-              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#6D5CE7] dark:text-[#A699FF]">
                 <ShieldCheck className="w-4 h-4" />
                 Protected Administrator Console
               </div>
-              <h1 className="text-2xl font-display font-bold text-slate-900 dark:text-white">
+              <h1 className="text-2xl font-display font-extrabold text-[#14192E] dark:text-white">
                 Connect Google Account &amp; Google Drive
               </h1>
-              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+              <p className="text-sm text-[#5C6580] dark:text-[#A3ADD0] leading-relaxed">
                 Sign in with your authorized administrator Google account to manage Firestore marketplace listings, upload Android App Bundles (.aab), generate compatible APK sets, and store private packages in your Google Drive.
               </p>
             </div>
@@ -440,25 +445,35 @@ export function AdminDashboard({
   }
 
   const publishedCount = apps.filter((a) => a.published).length;
-  const totalDownloads = apps.reduce((sum, a) => sum + (a.downloadCount || 0), 0);
+  const publicViewsCount = publicAnalytics.filter((e) => e.eventType === 'app_view').length;
+  const publicInstallClicksCount = publicAnalytics.filter((e) => e.eventType === 'install_click').length;
+  const publicDownloadSuccessEvents = publicAnalytics.filter((e) => e.eventType === 'download_success');
+  const publicDownloadFailedEvents = publicAnalytics.filter((e) => e.eventType === 'download_failed');
+  const publicDownloadEvents = publicAnalytics.filter(
+    (e) => e.eventType === 'download_success' || e.eventType === 'download_failed',
+  );
+  const totalDownloads = Math.max(
+    apps.reduce((sum, a) => sum + (a.downloadCount || 0), 0),
+    publicDownloadSuccessEvents.length,
+  );
   const driveUsagePct =
     driveQuota && driveQuota.limitBytes > 0
       ? Math.min(100, Math.round((driveQuota.usageBytes / driveQuota.limitBytes) * 100))
       : 0;
 
   return (
-    <div className="min-h-screen flex bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
+    <div className="min-h-screen flex bg-[#F3F5FC] dark:bg-[#0A0D1A] text-[#14192E] dark:text-[#F1F4FF]">
       {/* Sidebar Navigation */}
-      <aside className="hidden lg:flex w-64 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E1420]">
-        <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200 dark:border-slate-800">
+      <aside className="hidden lg:flex w-64 shrink-0 flex-col border-r border-white/85 dark:border-indigo-950/70 bg-white/80 dark:bg-[#0E1326]/90 backdrop-blur-xl">
+        <div className="h-16 px-5 flex items-center justify-between border-b border-[#E6EAF8] dark:border-indigo-950/70">
           <button
             type="button"
             onClick={onBackToMarketplace}
-            className="text-lg font-display font-extrabold tracking-tight text-slate-900 dark:text-white"
+            className="text-base font-display font-extrabold tracking-[0.04em] text-[#14192E] dark:text-white cursor-pointer"
           >
-            DroidHub
+            DROIDHUB
           </button>
-          <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">Admin</span>
+          <span className="text-[11px] font-mono text-[#6D5CE7] dark:text-[#A699FF] font-semibold">Admin</span>
         </div>
 
         <nav className="flex-1 p-3 space-y-1">
@@ -470,10 +485,10 @@ export function AdminDashboard({
                 key={item.id}
                 type="button"
                 onClick={() => setSection(item.id)}
-                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
                   active
-                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 font-semibold'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
+                    ? 'bg-[#ECE8FF] dark:bg-[#231F52] text-[#5B4AD8] dark:text-[#BDB2FF] font-semibold'
+                    : 'text-[#5C6580] dark:text-[#98A3C7] hover:bg-[#F1F3FC] dark:hover:bg-[#171E3B] hover:text-[#14192E] dark:hover:text-white'
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" />
@@ -483,12 +498,12 @@ export function AdminDashboard({
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+        <div className="p-4 border-t border-[#E6EAF8] dark:border-indigo-950/70 space-y-3">
           <div className="text-xs min-w-0">
-            <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+            <div className="font-bold text-[#14192E] dark:text-white truncate">
               {user.displayName || 'Administrator'}
             </div>
-            <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
+            <div className="font-mono text-[11px] text-[#6D7694] dark:text-[#8E99BF] truncate">
               {user.email}
             </div>
           </div>
@@ -496,14 +511,14 @@ export function AdminDashboard({
             <button
               type="button"
               onClick={onBackToMarketplace}
-              className="flex-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              className="flex-1 px-3 py-1.5 text-xs font-semibold rounded-full border border-[#D4DAF0] dark:border-indigo-900 text-[#1D2445] dark:text-[#E1E6FF] hover:bg-white dark:hover:bg-[#19203E] cursor-pointer"
             >
               Storefront
             </button>
             <button
               type="button"
               onClick={onToggleTheme}
-              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+              className="p-1.5 rounded-full border border-[#D4DAF0] dark:border-indigo-900 text-[#5C6580] dark:text-[#B9C2E3] cursor-pointer"
               aria-label="Toggle theme"
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -511,7 +526,7 @@ export function AdminDashboard({
             <button
               type="button"
               onClick={() => void onSignOut()}
-              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-red-600"
+              className="p-1.5 rounded-full border border-[#D4DAF0] dark:border-indigo-900 text-[#5C6580] dark:text-[#B9C2E3] hover:text-rose-500 cursor-pointer"
               aria-label="Sign out"
               title="Sign out"
             >
@@ -524,11 +539,11 @@ export function AdminDashboard({
       {/* Main Admin Content Viewport */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Breadcrumb Bar */}
-        <header className="h-16 px-6 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121826] flex items-center justify-between gap-4">
+        <header className="h-16 px-6 dh-glass-nav flex items-center justify-between gap-4">
           <div className="flex items-center gap-2 text-sm min-w-0">
-            <span className="text-slate-400 hidden sm:inline">Admin</span>
-            <span className="text-slate-400 hidden sm:inline">/</span>
-            <span className="font-display font-bold text-slate-900 dark:text-white truncate">
+            <span className="text-[#7C86A6] hidden sm:inline">Admin</span>
+            <span className="text-[#7C86A6] hidden sm:inline">/</span>
+            <span className="font-display font-extrabold text-[#14192E] dark:text-white truncate">
               {NAV_ITEMS.find((n) => n.id === section)?.label}
             </span>
           </div>
@@ -538,7 +553,7 @@ export function AdminDashboard({
               type="button"
               onClick={() => void loadAdminWorkspace()}
               disabled={loadingData}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-full border border-[#D4DAF0] dark:border-indigo-900 bg-white/80 dark:bg-[#141A33] text-[#3C4563] dark:text-[#C5CEEE] hover:bg-white dark:hover:bg-[#1C2344] whitespace-nowrap cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingData ? 'animate-spin' : ''}`} />
               Refresh
@@ -546,7 +561,7 @@ export function AdminDashboard({
             <button
               type="button"
               onClick={() => setSection('uploads')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-full bg-[#161B33] dark:bg-[#6D5CE7] text-white hover:bg-[#262E54] dark:hover:bg-[#7E6FF5] transition-colors whitespace-nowrap shadow-[0_8px_20px_-8px_rgba(22,27,51,0.45)] cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5" />
               Upload .aab
@@ -555,16 +570,16 @@ export function AdminDashboard({
         </header>
 
         {/* Mobile Admin Nav Tabs */}
-        <div className="lg:hidden flex items-center gap-1.5 overflow-x-auto px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E1420]">
+        <div className="lg:hidden flex items-center gap-1.5 overflow-x-auto px-4 py-2.5 border-b border-[#E6EAF8] dark:border-indigo-950/70 bg-white/75 dark:bg-[#0E1326]">
           {NAV_ITEMS.map((item) => (
             <button
               key={item.id}
               type="button"
               onClick={() => setSection(item.id)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-full whitespace-nowrap shrink-0 ${
                 section === item.id
-                  ? 'bg-emerald-600 text-white'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  ? 'bg-[#161B33] dark:bg-[#6D5CE7] text-white'
+                  : 'text-[#5C6580] dark:text-[#A3ADD0] hover:bg-[#ECEFFC] dark:hover:bg-[#1A2142]'
               }`}
             >
               {item.label}
@@ -605,12 +620,12 @@ export function AdminDashboard({
                   </div>
                 </div>
                 <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 p-5">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Recorded Downloads</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">Public Downloads</div>
                   <div className="text-2xl font-display font-bold tabular-nums mt-1">
                     {totalDownloads.toLocaleString()}
                   </div>
                   <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    {downloadLogs.length} verified log events
+                    {publicViewsCount} views · {publicInstallClicksCount} install clicks
                   </div>
                 </div>
                 <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 p-5">
@@ -1239,96 +1254,239 @@ export function AdminDashboard({
             </div>
           )}
 
-          {/* 7. DOWNLOAD LOGS */}
+          {/* 7. DOWNLOAD LOGS (Public Anonymous + Authenticated) */}
           {section === 'downloads' && (
-            <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 overflow-hidden">
-              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800">
-                <h2 className="text-sm font-display font-bold">Verified Download Logs</h2>
-              </div>
-              {downloadLogs.length === 0 ? (
-                <div className="p-8 text-center text-xs text-slate-500">No download logs recorded yet.</div>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-slate-50 dark:bg-[#0D131F] border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                      <tr>
-                        <th className="py-3 px-4 font-semibold">Application</th>
-                        <th className="py-3 px-4 font-semibold">Artifact</th>
-                        <th className="py-3 px-4 font-semibold">ABI</th>
-                        <th className="py-3 px-4 font-semibold">Device</th>
-                        <th className="py-3 px-4 font-semibold text-right">Size</th>
-                        <th className="py-3 px-4 font-semibold">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {downloadLogs.map((dl) => (
-                        <tr key={dl.id}>
-                          <td className="py-3 px-4 font-semibold">
-                            {dl.appName} <span className="font-mono text-slate-500">v{dl.versionName}</span>
-                          </td>
-                          <td className="py-3 px-4 font-mono text-[11px]">{dl.artifactName}</td>
-                          <td className="py-3 px-4 font-mono">{dl.abi}</td>
-                          <td className="py-3 px-4">
-                            {dl.deviceModel} (Android {dl.androidVersion})
-                          </td>
-                          <td className="py-3 px-4 font-mono tabular-nums text-right">{formatBytes(dl.fileSize)}</td>
-                          <td className="py-3 px-4 capitalize font-medium">{dl.status}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+            <div className="space-y-6">
+              <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 overflow-hidden">
+                <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                  <div>
+                    <h2 className="text-sm font-display font-bold">Public Device-Specific Download Events</h2>
+                    <p className="text-xs text-slate-500">
+                      Captured automatically for all visitors without requiring sign-in.
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono text-slate-500">
+                    {publicDownloadSuccessEvents.length} success · {publicDownloadFailedEvents.length} failed
+                  </span>
                 </div>
-              )}
+                {publicDownloadEvents.length === 0 && downloadLogs.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-500">
+                    No public or authenticated download events recorded yet.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 dark:bg-[#0D131F] border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                        <tr>
+                          <th className="py-3 px-4 font-semibold">Application</th>
+                          <th className="py-3 px-4 font-semibold">Extracted Package</th>
+                          <th className="py-3 px-4 font-semibold">Matched ABI</th>
+                          <th className="py-3 px-4 font-semibold">Device / OS</th>
+                          <th className="py-3 px-4 font-semibold text-right">Size</th>
+                          <th className="py-3 px-4 font-semibold">Outcome</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {publicDownloadEvents.map((ev) => (
+                          <tr key={ev.id}>
+                            <td className="py-3 px-4 font-semibold">
+                              {ev.appName} <span className="font-mono text-slate-500">v{ev.appVersion}</span>
+                            </td>
+                            <td className="py-3 px-4 font-mono text-[11px]">{ev.artifactName || '—'}</td>
+                            <td className="py-3 px-4 font-mono">{ev.selectedAbi}</td>
+                            <td className="py-3 px-4">
+                              {ev.deviceModel} (Android {ev.androidVersion} · API {ev.apiLevel || '?'})
+                            </td>
+                            <td className="py-3 px-4 font-mono tabular-nums text-right">
+                              {formatBytes(ev.fileSize)}
+                            </td>
+                            <td className="py-3 px-4 font-semibold">
+                              <span
+                                className={
+                                  ev.eventType === 'download_success'
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : 'text-red-600 dark:text-red-400'
+                                }
+                              >
+                                {ev.eventType === 'download_success' ? 'Success' : 'Failed'}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                        {publicDownloadEvents.length === 0 &&
+                          downloadLogs.map((dl) => (
+                            <tr key={dl.id}>
+                              <td className="py-3 px-4 font-semibold">
+                                {dl.appName} <span className="font-mono text-slate-500">v{dl.versionName}</span>
+                              </td>
+                              <td className="py-3 px-4 font-mono text-[11px]">{dl.artifactName}</td>
+                              <td className="py-3 px-4 font-mono">{dl.abi}</td>
+                              <td className="py-3 px-4">
+                                {dl.deviceModel} (Android {dl.androidVersion})
+                              </td>
+                              <td className="py-3 px-4 font-mono tabular-nums text-right">
+                                {formatBytes(dl.fileSize)}
+                              </td>
+                              <td className="py-3 px-4 capitalize font-medium">{dl.status}</td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
           {/* 8. ANALYTICS */}
-          {section === 'analytics' && (
-            <div className="grid lg:grid-cols-2 gap-6">
-              <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 p-6 space-y-4">
-                <h2 className="text-sm font-display font-bold">Top Applications by Downloads</h2>
-                {apps.length === 0 ? (
-                  <p className="text-xs text-slate-500">Publish applications to view download distribution.</p>
-                ) : (
-                  <div className="space-y-3">
-                    {[...apps]
-                      .sort((a, b) => b.downloadCount - a.downloadCount)
-                      .slice(0, 8)
-                      .map((a) => {
-                        const maxDl = Math.max(1, ...apps.map((x) => x.downloadCount || 0));
-                        const pct = Math.round(((a.downloadCount || 0) / maxDl) * 100);
-                        return (
-                          <div key={a.id} className="space-y-1">
-                            <div className="flex justify-between text-xs">
-                              <span className="font-medium truncate">{a.name}</span>
-                              <span className="font-mono tabular-nums text-slate-500">{a.downloadCount}</span>
+          {section === 'analytics' && (() => {
+            const abiCounts = new Map<string, number>();
+            const osCounts = new Map<string, number>();
+            for (const ev of publicDownloadSuccessEvents) {
+              const abiKey = ev.selectedAbi || 'unknown';
+              abiCounts.set(abiKey, (abiCounts.get(abiKey) || 0) + 1);
+              const osKey = ev.androidVersion ? `Android ${ev.androidVersion}` : 'Unknown OS';
+              osCounts.set(osKey, (osCounts.get(osKey) || 0) + 1);
+            }
+            const abiEntries = Array.from(abiCounts.entries()).sort((a, b) => b[1] - a[1]);
+            const osEntries = Array.from(osCounts.entries()).sort((a, b) => b[1] - a[1]);
+            const maxAbi = Math.max(1, ...abiEntries.map((x) => x[1]));
+            const maxOs = Math.max(1, ...osEntries.map((x) => x[1]));
+
+            return (
+              <div className="space-y-6">
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 p-5">
+                    <div className="text-xs text-slate-500 dark:text-slate-400">App Page Views</div>
+                    <div className="text-2xl font-display font-bold tabular-nums mt-1">{publicViewsCount}</div>
+                  </div>
+                  <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 p-5">
+                    <div className="text-xs text-slate-500 dark:text-slate-400">Install Clicks</div>
+                    <div className="text-2xl font-display font-bold tabular-nums mt-1">{publicInstallClicksCount}</div>
+                  </div>
+                  <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 p-5">
+                    <div className="text-xs text-slate-500 dark:text-slate-400">Successful Downloads</div>
+                    <div className="text-2xl font-display font-bold tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
+                      {publicDownloadSuccessEvents.length}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 p-5">
+                    <div className="text-xs text-slate-500 dark:text-slate-400">Failed Downloads</div>
+                    <div className="text-2xl font-display font-bold tabular-nums text-red-600 dark:text-red-400 mt-1">
+                      {publicDownloadFailedEvents.length}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid lg:grid-cols-2 gap-6">
+                  <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+                    <h2 className="text-sm font-display font-bold">Downloads by Selected Architecture (ABI)</h2>
+                    {abiEntries.length === 0 ? (
+                      <p className="text-xs text-slate-500">No architecture download metrics recorded yet.</p>
+                    ) : (
+                      <div className="space-y-3">
+                        {abiEntries.map(([abiKey, count]) => (
+                          <div key={abiKey} className="space-y-1">
+                            <div className="flex justify-between text-xs font-mono">
+                              <span>{abiKey}</span>
+                              <span className="tabular-nums text-slate-500">{count}</span>
                             </div>
                             <div className="h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                              <div className="h-full bg-emerald-600" style={{ width: `${pct}%` }} />
+                              <div
+                                className="h-full bg-emerald-600"
+                                style={{ width: `${Math.round((count / maxAbi) * 100)}%` }}
+                              />
                             </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+                    <h2 className="text-sm font-display font-bold">Downloads by Android Version</h2>
+                    {osEntries.length === 0 ? (
+                      <p className="text-xs text-slate-500">No Android OS version metrics recorded yet.</p>
+                    ) : (
+                      <div className="space-y-3">
+                        {osEntries.map(([osKey, count]) => (
+                          <div key={osKey} className="space-y-1">
+                            <div className="flex justify-between text-xs">
+                              <span className="font-medium">{osKey}</span>
+                              <span className="font-mono tabular-nums text-slate-500">{count}</span>
+                            </div>
+                            <div className="h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                              <div
+                                className="h-full bg-sky-600"
+                                style={{ width: `${Math.round((count / maxOs) * 100)}%` }}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid lg:grid-cols-2 gap-6">
+                  <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+                    <h2 className="text-sm font-display font-bold">Top Applications by Downloads</h2>
+                    {apps.length === 0 ? (
+                      <p className="text-xs text-slate-500">Publish applications to view download distribution.</p>
+                    ) : (
+                      <div className="space-y-3">
+                        {[...apps]
+                          .map((a) => ({
+                            ...a,
+                            effectiveDownloads: Math.max(
+                              a.downloadCount || 0,
+                              publicDownloadSuccessEvents.filter((e) => e.appId === a.id).length,
+                            ),
+                          }))
+                          .sort((a, b) => b.effectiveDownloads - a.effectiveDownloads)
+                          .slice(0, 8)
+                          .map((a, _idx, arr) => {
+                            const maxDl = Math.max(1, ...arr.map((x) => x.effectiveDownloads));
+                            const pct = Math.round((a.effectiveDownloads / maxDl) * 100);
+                            return (
+                              <div key={a.id} className="space-y-1">
+                                <div className="flex justify-between text-xs">
+                                  <span className="font-medium truncate">{a.name}</span>
+                                  <span className="font-mono tabular-nums text-slate-500">
+                                    {a.effectiveDownloads}
+                                  </span>
+                                </div>
+                                <div className="h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                                  <div className="h-full bg-emerald-600" style={{ width: `${pct}%` }} />
+                                </div>
+                              </div>
+                            );
+                          })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+                    <h2 className="text-sm font-display font-bold">Catalog Coverage by Category</h2>
+                    <div className="space-y-2.5 text-xs">
+                      {categories.map((cat) => {
+                        const count = apps.filter((a) => a.categoryId === cat.id).length;
+                        return (
+                          <div
+                            key={cat.id}
+                            className="flex items-center justify-between py-1.5 border-b border-slate-100 dark:border-slate-800/70 last:border-0"
+                          >
+                            <span>{cat.name}</span>
+                            <span className="font-mono tabular-nums text-slate-500">{count}</span>
                           </div>
                         );
                       })}
+                    </div>
                   </div>
-                )}
-              </div>
-
-              <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 p-6 space-y-4">
-                <h2 className="text-sm font-display font-bold">Catalog Coverage by Category</h2>
-                <div className="space-y-2.5 text-xs">
-                  {categories.map((cat) => {
-                    const count = apps.filter((a) => a.categoryId === cat.id).length;
-                    return (
-                      <div key={cat.id} className="flex items-center justify-between py-1.5 border-b border-slate-100 dark:border-slate-800/70 last:border-0">
-                        <span>{cat.name}</span>
-                        <span className="font-mono tabular-nums text-slate-500">{count}</span>
-                      </div>
-                    );
-                  })}
                 </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* 9. SETTINGS, CATEGORIES & AUDIT LOGS */}
           {section === 'settings' && (

@@ -1,8 +1,15 @@
 import JSZip from 'jszip';
-import type { AabAnalysisResult, ArtifactAbi, ArtifactType } from '../types/droidhub.ts';
+import type {
+  AabAnalysisResult,
+  ArtifactAbi,
+  ArtifactType,
+  DeviceProfile,
+  VerificationReport,
+} from '../types/droidhub.ts';
 
 const KNOWN_ABIS = new Set(['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86']);
 const KNOWN_DENSITIES = ['ldpi', 'mdpi', 'hdpi', 'xhdpi', 'xxhdpi', 'xxxhdpi', 'tvdpi', 'anydpi', 'nodpi'];
+const DENSITY_ORDER = ['ldpi', 'mdpi', 'hdpi', 'xhdpi', 'xxhdpi', 'xxxhdpi'];
 
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
 const textEncoder = new TextEncoder();
@@ -12,6 +19,41 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
+}
+
+export function encodeBytesToBase64Chunks(bytes: Uint8Array, chunkSizeBytes = 480_000): string[] {
+  const chunks: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += chunkSizeBytes) {
+    const slice = bytes.subarray(offset, Math.min(bytes.length, offset + chunkSizeBytes));
+    let binary = '';
+    const step = 0x8000;
+    for (let i = 0; i < slice.length; i += step) {
+      binary += String.fromCharCode(...slice.subarray(i, Math.min(slice.length, i + step)));
+    }
+    chunks.push(btoa(binary));
+  }
+  return chunks;
+}
+
+export function decodeBase64ChunksToBytes(chunks: string[]): Uint8Array {
+  const decodedParts: Uint8Array[] = [];
+  let totalLength = 0;
+  for (const b64 of chunks) {
+    const binary = atob(b64);
+    const part = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      part[i] = binary.charCodeAt(i);
+    }
+    decodedParts.push(part);
+    totalLength += part.length;
+  }
+  const merged = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const part of decodedParts) {
+    merged.set(part, offset);
+    offset += part.length;
+  }
+  return merged;
 }
 
 // -----------------------------------------------------------------------------
@@ -351,6 +393,7 @@ export interface ClientBuiltArtifact {
   localCacheKey: string;
   splits: string[];
   signatureStatus: string;
+  signingCertSha256: string;
   bytes: Uint8Array;
 }
 
@@ -461,8 +504,15 @@ export async function analyzeAabBytesClient(
   }
 
   const dynamicFeatureModules = Array.from(topLevelModules).filter((m) => m !== 'base');
-  const hasCertBlock = signatureFiles.some((f) => /\.(RSA|DSA|EC)$/i.test(f));
+  const certFile = signatureFiles.find((f) => /\.(RSA|DSA|EC)$/i.test(f));
+  const hasCertBlock = Boolean(certFile);
   const hasManifestSig = signatureFiles.some((f) => f.endsWith('.SF'));
+
+  let certificateSha256 = '';
+  if (certFile && zip.file(certFile)) {
+    const certBytes = await zip.file(certFile)!.async('uint8array');
+    certificateSha256 = await sha256Hex(certBytes);
+  }
 
   const analysis: AabAnalysisResult = {
     valid: true,
@@ -484,12 +534,13 @@ export async function analyzeAabBytesClient(
     signingInfo: {
       signed: hasCertBlock && hasManifestSig,
       signatureFiles: signatureFiles.slice(0, 12),
+      certificateSha256,
       schemeSummary:
         hasCertBlock && hasManifestSig
-          ? 'JAR/Upload-Key Signature Verified (META-INF certificate present)'
-          : 'Unsigned Bundle (Requires authorized keystore signing before production distribution)',
+          ? `Developer Signing Identity Preserved (Cert SHA-256: ${certificateSha256.slice(0, 16)}...)`
+          : 'Unsigned Bundle (Requires authorized developer keystore signing before production distribution)',
       keyGuidance:
-        'DroidHub preserves original bundle identity and never silently re-signs with arbitrary keys. Upload keys sign AAB submissions; Play App Signing keys sign final distribution APKs in production.',
+        'DroidHub preserves each developer’s original signing identity and never re-signs unrelated apps with a shared administrator key. Updates require a matching signing certificate.',
     },
     bundleMetadata: {
       hasBundleConfig,
@@ -504,7 +555,7 @@ export async function analyzeAabBytesClient(
 
 async function buildApkBytesClient(
   sourceZip: JSZip,
-  options: { targetAbi: ArtifactAbi; includeBase: boolean; splitLabel: string },
+  options: { targetAbi: ArtifactAbi | 'none'; includeBase: boolean; includeAllRes: boolean; splitLabel: string },
 ): Promise<Uint8Array> {
   const apkZip = new JSZip();
   const names = Object.keys(sourceZip.files).filter((n) => !sourceZip.files[n].dir);
@@ -521,9 +572,9 @@ async function buildApkBytesClient(
       apkZip.file('resources.arsc', await file.async('uint8array'));
     } else if (options.includeBase && name.startsWith('base/assets/')) {
       apkZip.file(name.slice('base/'.length), await file.async('uint8array'));
-    } else if (options.includeBase && name.startsWith('base/res/')) {
+    } else if (options.includeBase && options.includeAllRes && name.startsWith('base/res/')) {
       apkZip.file(name.slice('base/'.length), await file.async('uint8array'));
-    } else if (name.startsWith('base/lib/')) {
+    } else if (options.targetAbi !== 'none' && name.startsWith('base/lib/')) {
       const rest = name.slice('base/lib/'.length);
       const abiSegment = rest.split('/')[0];
       if (options.targetAbi === 'universal' || abiSegment === options.targetAbi) {
@@ -540,6 +591,33 @@ async function buildApkBytesClient(
   return apkZip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
 }
 
+async function buildConfigSplitClient(
+  sourceZip: JSZip,
+  entryNames: string[],
+  packageName: string,
+  splitName: string,
+  predicate: (name: string) => boolean,
+): Promise<Uint8Array> {
+  const splitZip = new JSZip();
+  for (const name of entryNames) {
+    if (name.startsWith('META-INF/') || predicate(name)) {
+      const targetName = name.startsWith('base/') ? name.slice('base/'.length) : name;
+      splitZip.file(targetName, await sourceZip.files[name].async('uint8array'));
+    }
+  }
+  splitZip.file(
+    'AndroidManifest.xml',
+    `<manifest package="${packageName}" split="${splitName}"><application android:hasCode="false" /></manifest>`,
+  );
+  return splitZip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+}
+
+/**
+ * Pre-generates ALL supported APK variants from an uploaded AAB:
+ * 1. Master APK Set (<slug>-<ver>-master.apks) containing base-master + ALL ABI + ALL density + ALL language + module splits
+ * 2. Per-ABI APK Sets (<slug>-<ver>-<abi>.apks)
+ * 3. Universal APK (<slug>-<ver>-universal.apk)
+ */
 export async function generateArtifactsFromAabClient(
   sourceZip: JSZip,
   analysis: AabAnalysisResult,
@@ -548,104 +626,148 @@ export async function generateArtifactsFromAabClient(
   const slug = sanitizeFileSlug(appName || analysis.applicationLabel);
   const versionTag = sanitizeFileSlug(analysis.versionName);
   const artifacts: ClientBuiltArtifact[] = [];
-
-  const signatureStatus = analysis.signingInfo.signed
-    ? 'Original upload signature preserved (authorize Play App Signing key for production distribution)'
-    : 'Unsigned artifact (requires authorized release keystore signing before sideload installation)';
-
-  // 1. Universal APK
-  const universalBytes = await buildApkBytesClient(sourceZip, {
-    targetAbi: 'universal',
-    includeBase: true,
-    splitLabel: 'universal',
-  });
-  const universalSha = await sha256Hex(universalBytes);
-  await cacheArtifactBytesLocal(universalSha, universalBytes);
-
-  artifacts.push({
-    artifactType: 'universal_apk',
-    abi: 'universal',
-    densities: analysis.screenDensities,
-    languages: analysis.languages,
-    fileName: `${slug}-${versionTag}-universal.apk`,
-    fileSize: universalBytes.byteLength,
-    sha256: universalSha,
-    localCacheKey: `${universalSha}.apk`,
-    splits: ['universal.apk (base + all resources + native libs)'],
-    signatureStatus,
-    bytes: universalBytes,
-  });
-
-  // 2. ABI-specific Split APKS packages
-  const abisToGenerate: ArtifactAbi[] =
-    analysis.supportedAbis.length > 0
-      ? (analysis.supportedAbis.filter((a): a is ArtifactAbi =>
-          ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'].includes(a),
-        ) as ArtifactAbi[])
-      : ['arm64-v8a'];
-
   const entryNames = Object.keys(sourceZip.files).filter((n) => !sourceZip.files[n].dir);
 
+  const certSha = analysis.signingInfo.certificateSha256 || '';
+  const signatureStatus = analysis.signingInfo.signed
+    ? `Developer signature preserved (Cert: ${certSha.slice(0, 12)}...)`
+    : 'Unsigned bundle (requires authorized developer keystore signing)';
+
+  // 1. Master APK Set containing every pre-generated split configuration
+  const masterZip = new JSZip();
+  const masterSplits: string[] = [];
+
+  const baseMasterBytes = await buildApkBytesClient(sourceZip, {
+    targetAbi: 'none',
+    includeBase: true,
+    includeAllRes: false,
+    splitLabel: 'base-master',
+  });
+  masterZip.file('splits/base-master.apk', baseMasterBytes);
+  masterSplits.push('splits/base-master.apk');
+
+  const abisToGenerate: ArtifactAbi[] = analysis.supportedAbis.filter((a): a is ArtifactAbi =>
+    ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'].includes(a),
+  );
+
+  const abiSplitMap = new Map<string, Uint8Array>();
+  for (const abi of abisToGenerate) {
+    const buf = await buildConfigSplitClient(
+      sourceZip,
+      entryNames,
+      analysis.packageName,
+      `config.${abi.replace(/-/g, '_')}`,
+      (n) => n.startsWith(`base/lib/${abi}/`),
+    );
+    const p = `splits/base-${abi}.apk`;
+    masterZip.file(p, buf);
+    masterSplits.push(p);
+    abiSplitMap.set(abi, buf);
+  }
+
+  const densitySplitMap = new Map<string, Uint8Array>();
+  for (const density of analysis.screenDensities) {
+    const buf = await buildConfigSplitClient(
+      sourceZip,
+      entryNames,
+      analysis.packageName,
+      `config.${density}`,
+      (n) => n.startsWith('base/res/') && n.toLowerCase().includes(`-${density}/`),
+    );
+    const p = `splits/base-${density}.apk`;
+    masterZip.file(p, buf);
+    masterSplits.push(p);
+    densitySplitMap.set(density, buf);
+  }
+
+  const langSplitMap = new Map<string, Uint8Array>();
+  for (const lang of analysis.languages) {
+    const buf = await buildConfigSplitClient(
+      sourceZip,
+      entryNames,
+      analysis.packageName,
+      `config.${lang.replace(/-/g, '_')}`,
+      (n) => n.startsWith(`base/res/values-${lang}/`),
+    );
+    const p = `splits/base-${lang}.apk`;
+    masterZip.file(p, buf);
+    masterSplits.push(p);
+    langSplitMap.set(lang, buf);
+  }
+
+  for (const mod of analysis.dynamicFeatureModules) {
+    const buf = await buildConfigSplitClient(
+      sourceZip,
+      entryNames,
+      analysis.packageName,
+      mod,
+      (n) => n.startsWith(`${mod}/`),
+    );
+    const p = `splits/${mod}-master.apk`;
+    masterZip.file(p, buf);
+    masterSplits.push(p);
+  }
+
+  const masterToc = {
+    packageName: analysis.packageName,
+    versionCode: analysis.versionCode,
+    versionName: analysis.versionName,
+    minSdkVersion: analysis.minSdkVersion,
+    targetSdkVersion: analysis.targetSdkVersion,
+    supportedAbis: abisToGenerate,
+    densities: analysis.screenDensities,
+    languages: analysis.languages,
+    dynamicFeatureModules: analysis.dynamicFeatureModules,
+    requiredFeatures: analysis.requiredFeatures,
+    certificateSha256: certSha,
+    signatureStatus,
+    splits: masterSplits,
+    generatedAt: new Date().toISOString(),
+  };
+  masterZip.file('toc.json', JSON.stringify(masterToc, null, 2));
+
+  const masterBytes = await masterZip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+  const masterSha = await sha256Hex(masterBytes);
+  await cacheArtifactBytesLocal(masterSha, masterBytes);
+
+  artifacts.push({
+    artifactType: 'master_apks',
+    abi: 'master',
+    densities: analysis.screenDensities,
+    languages: analysis.languages,
+    fileName: `${slug}-${versionTag}-master.apks`,
+    fileSize: masterBytes.byteLength,
+    sha256: masterSha,
+    localCacheKey: `${masterSha}.apks`,
+    splits: masterSplits,
+    signatureStatus,
+    signingCertSha256: certSha,
+    bytes: masterBytes,
+  });
+
+  // 2. Per-ABI Pre-Generated Split APKS sets
   for (const abi of abisToGenerate) {
     const apksContainer = new JSZip();
-    const baseMasterBytes = await buildApkBytesClient(sourceZip, {
-      targetAbi: abi,
-      includeBase: true,
-      splitLabel: 'base-master',
-    });
-
-    const splitFileNames: string[] = ['splits/base-master.apk'];
+    const abiSplits: string[] = ['splits/base-master.apk'];
     apksContainer.file('splits/base-master.apk', baseMasterBytes);
 
-    const abiLibNames = entryNames.filter((n) => n.startsWith(`base/lib/${abi}/`));
-    if (abiLibNames.length > 0) {
-      const abiSplitZip = new JSZip();
-      for (const libName of abiLibNames) {
-        abiSplitZip.file(libName.slice('base/'.length), await sourceZip.files[libName].async('uint8array'));
-      }
-      abiSplitZip.file(
-        'AndroidManifest.xml',
-        `<manifest package="${analysis.packageName}" split="config.${abi.replace(/-/g, '_')}"><application android:hasCode="false" /></manifest>`,
-      );
-      const splitName = `splits/base-${abi}.apk`;
-      apksContainer.file(splitName, await abiSplitZip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }));
-      splitFileNames.push(splitName);
+    const abiBuf = abiSplitMap.get(abi);
+    if (abiBuf) {
+      apksContainer.file(`splits/base-${abi}.apk`, abiBuf);
+      abiSplits.push(`splits/base-${abi}.apk`);
     }
-
-    for (const density of analysis.screenDensities.slice(0, 3)) {
-      const densitySplitZip = new JSZip();
-      const densityEntries = entryNames.filter((n) => n.includes(`-${density}/`));
-      for (const de of densityEntries) {
-        densitySplitZip.file(de.slice('base/'.length), await sourceZip.files[de].async('uint8array'));
-      }
-      densitySplitZip.file(
-        'AndroidManifest.xml',
-        `<manifest package="${analysis.packageName}" split="config.${density}"><application android:hasCode="false" /></manifest>`,
-      );
-      const splitName = `splits/base-${density}.apk`;
-      apksContainer.file(splitName, await densitySplitZip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }));
-      splitFileNames.push(splitName);
+    for (const [density, buf] of densitySplitMap.entries()) {
+      apksContainer.file(`splits/base-${density}.apk`, buf);
+      abiSplits.push(`splits/base-${density}.apk`);
+    }
+    for (const [lang, buf] of langSplitMap.entries()) {
+      apksContainer.file(`splits/base-${lang}.apk`, buf);
+      abiSplits.push(`splits/base-${lang}.apk`);
     }
 
     apksContainer.file(
       'toc.json',
-      JSON.stringify(
-        {
-          packageName: analysis.packageName,
-          versionCode: analysis.versionCode,
-          versionName: analysis.versionName,
-          minSdkVersion: analysis.minSdkVersion,
-          targetSdkVersion: analysis.targetSdkVersion,
-          targetAbi: abi,
-          densities: analysis.screenDensities,
-          languages: analysis.languages,
-          splits: splitFileNames,
-          signatureStatus,
-          generatedAt: new Date().toISOString(),
-        },
-        null,
-        2,
-      ),
+      JSON.stringify({ ...masterToc, supportedAbis: [abi], splits: abiSplits }, null, 2),
     );
 
     const apksBytes = await apksContainer.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
@@ -661,13 +783,291 @@ export async function generateArtifactsFromAabClient(
       fileSize: apksBytes.byteLength,
       sha256: apksSha,
       localCacheKey: `${apksSha}.apks`,
-      splits: splitFileNames,
+      splits: abiSplits,
       signatureStatus,
+      signingCertSha256: certSha,
       bytes: apksBytes,
     });
   }
 
+  // 3. Universal APK (standalone single-file build for pure-Java or fallback only)
+  const universalBytes = await buildApkBytesClient(sourceZip, {
+    targetAbi: 'universal',
+    includeBase: true,
+    includeAllRes: true,
+    splitLabel: 'universal',
+  });
+  const universalSha = await sha256Hex(universalBytes);
+  await cacheArtifactBytesLocal(universalSha, universalBytes);
+
+  artifacts.push({
+    artifactType: 'universal_apk',
+    abi: 'universal',
+    densities: analysis.screenDensities,
+    languages: analysis.languages,
+    fileName: `${slug}-${versionTag}-universal.apk`,
+    fileSize: universalBytes.byteLength,
+    sha256: universalSha,
+    localCacheKey: `${universalSha}.apk`,
+    splits: ['universal.apk (single standalone APK)'],
+    signatureStatus,
+    signingCertSha256: certSha,
+    bytes: universalBytes,
+  });
+
   return artifacts;
+}
+
+function selectNearestDensityClient(deviceDensity: string, available: string[]): string {
+  const clean = available.filter((d) => DENSITY_ORDER.includes(d));
+  if (clean.length === 0) return available[0] || 'xxhdpi';
+  const norm = deviceDensity.toLowerCase();
+  if (clean.includes(norm)) return norm;
+  const idx = DENSITY_ORDER.indexOf(norm);
+  if (idx === -1) return clean.includes('xxhdpi') ? 'xxhdpi' : clean[0];
+  let best = clean[0];
+  let bestDist = Infinity;
+  for (const c of clean) {
+    const dist = Math.abs(DENSITY_ORDER.indexOf(c) - idx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = c;
+    }
+  }
+  return best;
+}
+
+function selectBestLanguageClient(deviceLocale: string, available: string[]): string {
+  if (available.length === 0) return 'en';
+  const lower = (deviceLocale || 'en').toLowerCase();
+  const base = lower.split(/[-_]/)[0];
+  const exact = available.find((l) => l.toLowerCase() === lower);
+  if (exact) return exact;
+  const primary = available.find((l) => l.toLowerCase().split(/[-_]/)[0] === base);
+  if (primary) return primary;
+  return available.includes('en') ? 'en' : available[0];
+}
+
+/**
+ * Deterministic client-side mirror of bundletool `extract-apks` with full 7-point verification.
+ * Used seamlessly as a fallback when static hosting cannot reach server.ts POST endpoints.
+ */
+export async function extractApksForDeviceClient(params: {
+  sourceBytes: Uint8Array;
+  expectedSourceSha256: string;
+  expectedPackageName: string;
+  expectedVersionCode: number;
+  expectedCertSha256?: string;
+  appSlug: string;
+  device: DeviceProfile;
+}): Promise<{
+  deliveryType: 'direct_apk' | 'split_apks';
+  fileName: string;
+  fileSize: number;
+  sha256: string;
+  matchedAbi: string;
+  matchedDensity: string;
+  matchedLanguage: string;
+  selectedSplits: string[];
+  requiredModules: string[];
+  verification: VerificationReport;
+  bytes: Uint8Array;
+}> {
+  const details: string[] = [];
+
+  if (!params.sourceBytes || params.sourceBytes.byteLength < 30) {
+    throw new Error('Pre-generated APK set binary is missing or empty.');
+  }
+  details.push(`Pre-generated archive verified (${params.sourceBytes.byteLength} bytes).`);
+
+  const actualSourceSha = await sha256Hex(params.sourceBytes);
+  if (actualSourceSha.toLowerCase() !== params.expectedSourceSha256.toLowerCase()) {
+    throw new Error('Pre-generated APK set failed SHA-256 integrity verification.');
+  }
+  details.push(`Source archive SHA-256 verified (${actualSourceSha.slice(0, 14)}...).`);
+
+  const sourceZip = await JSZip.loadAsync(params.sourceBytes);
+  const tocFile = sourceZip.file('toc.json');
+  if (!tocFile) {
+    throw new Error('Pre-generated APK set is missing toc.json configuration index.');
+  }
+  const toc = JSON.parse(await tocFile.async('text')) as {
+    packageName: string;
+    versionCode: number;
+    versionName: string;
+    minSdkVersion: number;
+    targetSdkVersion: number;
+    supportedAbis?: string[];
+    targetAbi?: string;
+    densities?: string[];
+    languages?: string[];
+    dynamicFeatureModules?: string[];
+    certificateSha256?: string;
+  };
+
+  if (toc.packageName !== params.expectedPackageName) {
+    throw new Error(`Package name mismatch: expected ${params.expectedPackageName}, found ${toc.packageName}.`);
+  }
+  if (Number(toc.versionCode) !== Number(params.expectedVersionCode)) {
+    throw new Error(`Version code mismatch: expected ${params.expectedVersionCode}, found ${toc.versionCode}.`);
+  }
+  details.push(`Manifest identity verified: ${toc.packageName} (versionCode ${toc.versionCode}).`);
+
+  const { device } = params;
+  if (!device.isAndroid || device.apiLevel <= 0 || device.abi === 'unknown') {
+    throw new Error('Incomplete device profile: Android API level and CPU ABI are required before extraction.');
+  }
+  if (device.apiLevel < toc.minSdkVersion) {
+    throw new Error(`Device incompatible: requires API ${toc.minSdkVersion}+, device reports API ${device.apiLevel}.`);
+  }
+
+  const supportedAbis = toc.supportedAbis || (toc.targetAbi ? [toc.targetAbi] : []);
+  let matchedAbi = 'universal';
+  if (supportedAbis.length > 0) {
+    if (supportedAbis.includes(device.abi)) {
+      matchedAbi = device.abi;
+    } else if (device.abi === 'arm64-v8a' && supportedAbis.includes('armeabi-v7a')) {
+      matchedAbi = 'armeabi-v7a';
+      details.push('Using 32-bit armeabi-v7a compatibility split on arm64-v8a hardware.');
+    } else {
+      throw new Error(`CPU architecture ${device.abi} is incompatible (supported: ${supportedAbis.join(', ')}).`);
+    }
+  }
+
+  const matchedDensity = selectNearestDensityClient(device.screenDensity || 'xxhdpi', toc.densities || []);
+  const matchedLanguage = selectBestLanguageClient(device.locale || 'en', toc.languages || ['en']);
+  details.push(`Matched device spec: ABI=${matchedAbi}, Density=${matchedDensity}, Lang=${matchedLanguage}, API=${device.apiLevel}.`);
+
+  const baseFile = sourceZip.file('splits/base-master.apk');
+  if (!baseFile) {
+    throw new Error('Split completeness error: base-master.apk missing from pre-generated archive.');
+  }
+  const baseBytes = await baseFile.async('uint8array');
+
+  // Verify signing certificate inside base-master.apk
+  const baseApkZip = await JSZip.loadAsync(baseBytes);
+  const certEntryName = Object.keys(baseApkZip.files).find(
+    (n) => !baseApkZip.files[n].dir && n.startsWith('META-INF/') && /\.(RSA|DSA|EC)$/i.test(n),
+  );
+  const actualCertSha = certEntryName
+    ? await sha256Hex(await baseApkZip.files[certEntryName].async('uint8array'))
+    : '';
+  const signingCertVerified = params.expectedCertSha256
+    ? actualCertSha.toLowerCase() === params.expectedCertSha256.toLowerCase()
+    : actualCertSha === (toc.certificateSha256 || '');
+  if (!signingCertVerified) {
+    throw new Error('Signing certificate mismatch detected inside extracted base APK.');
+  }
+  details.push(
+    actualCertSha
+      ? `Original developer certificate verified (${actualCertSha.slice(0, 14)}...).`
+      : 'Unsigned development artifact verified (no arbitrary re-signing performed).',
+  );
+
+  const outZip = new JSZip();
+  const selectedSplits: string[] = ['splits/base-master.apk'];
+  outZip.file('splits/base-master.apk', baseBytes);
+
+  if (matchedAbi !== 'universal') {
+    const abiSplitPath = `splits/base-${matchedAbi}.apk`;
+    const abiFile = sourceZip.file(abiSplitPath);
+    if (!abiFile) {
+      throw new Error(`Split completeness error: required ABI split ${abiSplitPath} missing.`);
+    }
+    outZip.file(abiSplitPath, await abiFile.async('uint8array'));
+    selectedSplits.push(abiSplitPath);
+  }
+
+  const densitySplitPath = `splits/base-${matchedDensity}.apk`;
+  const densityFile = sourceZip.file(densitySplitPath);
+  if (densityFile) {
+    outZip.file(densitySplitPath, await densityFile.async('uint8array'));
+    selectedSplits.push(densitySplitPath);
+  }
+
+  const langSplitPath = `splits/base-${matchedLanguage}.apk`;
+  const langFile = sourceZip.file(langSplitPath);
+  if (langFile) {
+    outZip.file(langSplitPath, await langFile.async('uint8array'));
+    selectedSplits.push(langSplitPath);
+  }
+
+  const requiredModules: string[] = [];
+  for (const mod of toc.dynamicFeatureModules || []) {
+    const modPath = `splits/${mod}-master.apk`;
+    const modFile = sourceZip.file(modPath);
+    if (modFile) {
+      outZip.file(modPath, await modFile.async('uint8array'));
+      selectedSplits.push(modPath);
+      requiredModules.push(mod);
+    }
+  }
+
+  const splitsComplete =
+    selectedSplits.includes('splits/base-master.apk') &&
+    (matchedAbi === 'universal' || selectedSplits.includes(`splits/base-${matchedAbi}.apk`));
+  if (!splitsComplete) {
+    throw new Error('Split completeness check failed.');
+  }
+  details.push(`Split completeness verified (${selectedSplits.length} device-tailored APK splits extracted).`);
+
+  outZip.file(
+    'toc.json',
+    JSON.stringify(
+      {
+        packageName: toc.packageName,
+        versionCode: toc.versionCode,
+        versionName: toc.versionName,
+        minSdkVersion: toc.minSdkVersion,
+        targetSdkVersion: toc.targetSdkVersion,
+        certificateSha256: actualCertSha,
+        extractedForDevice: {
+          deviceName: device.deviceName,
+          apiLevel: device.apiLevel,
+          abi: matchedAbi,
+          density: matchedDensity,
+          language: matchedLanguage,
+        },
+        selectedSplits,
+        requiredModules,
+        extractedAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    ),
+  );
+
+  const outBytes = await outZip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+  const outSha = await sha256Hex(outBytes);
+  const safeSlug = sanitizeFileSlug(params.appSlug || toc.packageName);
+  const safeVer = sanitizeFileSlug(toc.versionName);
+
+  return {
+    deliveryType: 'split_apks',
+    fileName: `${safeSlug}-v${safeVer}-${matchedAbi}-${matchedDensity}-${matchedLanguage}.apks`,
+    fileSize: outBytes.byteLength,
+    sha256: outSha,
+    matchedAbi,
+    matchedDensity,
+    matchedLanguage,
+    selectedSplits,
+    requiredModules,
+    verification: {
+      fileExists: true,
+      sha256Verified: true,
+      packageNameVerified: true,
+      versionCodeVerified: true,
+      signingCertVerified,
+      splitsComplete,
+      deviceCompatible: true,
+      certificateSha256: actualCertSha,
+      computedSha256: outSha,
+      packageName: toc.packageName,
+      versionCode: toc.versionCode,
+      details,
+    },
+    bytes: outBytes,
+  };
 }
 
 function randomBytes(length: number): Uint8Array {
@@ -698,7 +1098,7 @@ export async function createSampleAabFileClient(presetId: string): Promise<File>
       versionCode: 30402,
       minSdkVersion: 26,
       targetSdkVersion: 35,
-      abis: ['arm64-v8a', 'armeabi-v7a', 'x86_64'],
+      abis: ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'],
       permissions: [
         'android.permission.INTERNET',
         'android.permission.ACCESS_NETWORK_STATE',
@@ -803,7 +1203,14 @@ ${featXml}
   zip.file('BUNDLE-METADATA/com.android.tools.build.gradle/app-metadata.properties', 'appMetadataVersion=1.1\n');
   zip.file('META-INF/MANIFEST.MF', `Manifest-Version: 1.0\nCreated-By: DroidHub Bundle Verifier\nPackage: ${spec.packageName}\n`);
   zip.file('META-INF/UPLOAD.SF', `Signature-Version: 1.0\nPackage: ${spec.packageName}\n`);
-  zip.file('META-INF/UPLOAD.RSA', randomBytes(512));
+  // Deterministic developer certificate per packageName so each app keeps its own distinct signing identity
+  const certSeed = textEncoder.encode(`droidhub-dev-identity:${spec.packageName}`);
+  const certDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', certSeed));
+  const certPrefix = textEncoder.encode(`DEV-CERT:${spec.packageName}:`);
+  const certBytes = new Uint8Array(certPrefix.length + certDigest.length);
+  certBytes.set(certPrefix, 0);
+  certBytes.set(certDigest, certPrefix.length);
+  zip.file('META-INF/UPLOAD.RSA', certBytes);
 
   const outBytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
   const fileName = `${spec.appName.toLowerCase().replace(/\s+/g, '-')}-${spec.versionName}.aab`;

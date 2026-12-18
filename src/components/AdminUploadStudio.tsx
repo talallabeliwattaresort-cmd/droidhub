@@ -13,12 +13,14 @@ import {
 import {
   analyzeAabBytesClient,
   createSampleAabFileClient,
+  encodeBytesToBase64Chunks,
   generateArtifactsFromAabClient,
 } from '../lib/aabClientProcessor.ts';
 import {
   ensureNestedDriveFolderPathClient,
   uploadFileToDriveClient,
 } from '../lib/driveClient.ts';
+import { auth } from '../lib/firebase.ts';
 import { recordFailedAabUpload, saveProcessedReleaseToFirestore } from '../lib/firestoreStore.ts';
 import {
   formatBytes,
@@ -51,6 +53,7 @@ interface ProcessedPayload {
     sha256Verified: boolean;
   };
   artifacts: GeneratedArtifactSummary[];
+  artifactBlobs: Map<string, Uint8Array>;
 }
 
 const SAMPLE_PRESETS = [
@@ -227,11 +230,11 @@ export function AdminUploadStudio({
         expectedSha256: analysis.sha256,
       });
 
-      setProcessingStep('Step 3/4: Building Universal APK & ABI-specific split .apks packages...');
+      setProcessingStep('Step 3/4: Pre-generating Master Split Set (all ABIs, densities, languages), per-ABI sets & Universal APK...');
       const builtArtifacts = await generateArtifactsFromAabClient(zip, analysis, resolvedAppName);
 
       setProcessingStep(
-        `Step 4/4: Uploading ${builtArtifacts.length} generated APK artifact(s) to Google Drive (Generated_APK)...`,
+        `Step 4/4: Uploading ${builtArtifacts.length} pre-generated APK artifact(s) to Google Drive (Generated_APK)...`,
       );
       const genVersionFolderId = await ensureNestedDriveFolderPathClient(
         driveAccessToken,
@@ -240,6 +243,8 @@ export function AdminUploadStudio({
       );
 
       const uploadedArtifacts: GeneratedArtifactSummary[] = [];
+      const artifactBlobs = new Map<string, Uint8Array>();
+
       for (let i = 0; i < builtArtifacts.length; i++) {
         const art = builtArtifacts[i];
         setProcessingStep(
@@ -258,6 +263,7 @@ export function AdminUploadStudio({
         if (!up.sha256Verified) {
           throw new Error(`SHA-256 checksum mismatch after uploading ${art.fileName} to Google Drive.`);
         }
+        artifactBlobs.set(art.sha256, art.bytes);
         uploadedArtifacts.push({
           artifactType: art.artifactType,
           abi: art.abi,
@@ -269,9 +275,36 @@ export function AdminUploadStudio({
           localCacheKey: art.localCacheKey,
           splits: art.splits,
           signatureStatus: art.signatureStatus,
+          signingCertSha256: art.signingCertSha256,
           driveFileId: up.id,
           drivePath: `${driveSettings.rootFolderName}/Generated_APK/${resolvedAppName}/${analysis.versionName}/${art.fileName}`,
         });
+      }
+
+      // Best-effort: warm server.ts artifact cache so public visitors get instant server-side bundletool extract-apks
+      try {
+        const idToken = await auth.currentUser?.getIdToken();
+        if (idToken) {
+          const toWarm = builtArtifacts
+            .filter((a) => (a.artifactType === 'master_apks' || a.artifactType === 'universal_apk') && a.bytes.byteLength <= 15 * 1024 * 1024)
+            .map((a) => ({
+              localCacheKey: a.localCacheKey,
+              sha256: a.sha256,
+              dataBase64: encodeBytesToBase64Chunks(a.bytes, a.bytes.byteLength + 1)[0] || '',
+            }));
+          if (toWarm.length > 0) {
+            await fetch('/api/admin/aab/cache-artifacts', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({ artifacts: toWarm }),
+            });
+          }
+        }
+      } catch {
+        // Static preview fallback uses Firestore artifact_chunks mirror automatically
       }
 
       const data: ProcessedPayload = {
@@ -285,6 +318,7 @@ export function AdminUploadStudio({
           sha256Verified: uploadedOrig.sha256Verified,
         },
         artifacts: uploadedArtifacts,
+        artifactBlobs,
       };
 
       setProcessed(data);
@@ -336,6 +370,7 @@ export function AdminUploadStudio({
         analysis: processed.analysis,
         originalAab: processed.originalAab,
         artifacts: processed.artifacts,
+        artifactBlobs: processed.artifactBlobs,
       });
 
       await onReleaseSaved();
@@ -695,13 +730,35 @@ export function AdminUploadStudio({
             </div>
           </div>
 
-          <div className="p-4 rounded-lg bg-slate-50 dark:bg-[#0D131F] border border-slate-200 dark:border-slate-800 text-xs space-y-1">
+          <div className="p-4 rounded-lg bg-slate-50 dark:bg-[#0D131F] border border-slate-200 dark:border-slate-800 text-xs space-y-1.5">
             <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-slate-100">
               <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
               Signing Analysis: {processed.analysis.signingInfo.schemeSummary}
             </div>
+            {processed.analysis.signingInfo.certificateSha256 && (
+              <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300 break-all">
+                Developer Certificate SHA-256: {processed.analysis.signingInfo.certificateSha256}
+              </div>
+            )}
             <p className="text-slate-600 dark:text-slate-400">{processed.analysis.signingInfo.keyGuidance}</p>
           </div>
+
+          {selectedExistingApp?.signingCertSha256 &&
+            processed.analysis.signingInfo.certificateSha256 &&
+            selectedExistingApp.signingCertSha256.toLowerCase() !==
+              processed.analysis.signingInfo.certificateSha256.toLowerCase() && (
+              <div className="p-4 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-300 dark:border-red-900 text-xs text-red-800 dark:text-red-300 flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <div className="font-semibold">Signing Certificate Mismatch Detected</div>
+                  <p>
+                    Existing listing &quot;{selectedExistingApp.name}&quot; uses certificate{' '}
+                    <code className="font-mono">{selectedExistingApp.signingCertSha256.slice(0, 16)}...</code>, but this bundle is signed with{' '}
+                    <code className="font-mono">{processed.analysis.signingInfo.certificateSha256.slice(0, 16)}...</code>. Android will reject updating existing installations unless both versions share the exact same developer signing key.
+                  </p>
+                </div>
+              </div>
+            )}
 
           <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
             <table className="w-full text-left text-xs">

@@ -7,9 +7,11 @@ import {
   type DeviceProfile,
 } from '../types/droidhub.ts';
 
+const DENSITY_ORDER = ['ldpi', 'mdpi', 'hdpi', 'xhdpi', 'xxhdpi', 'xxxhdpi'];
+
 function androidVersionToApi(version: string): number {
   const num = Number.parseFloat(version);
-  if (!Number.isFinite(num)) return 0;
+  if (!Number.isFinite(num) || num <= 0) return 0;
   if (num >= 16) return 36;
   if (num >= 15) return 35;
   if (num >= 14) return 34;
@@ -37,8 +39,76 @@ function estimateDensityBucket(dpr: number): string {
   return 'mdpi';
 }
 
+function collectBrowserHardwareFeatures(): string[] {
+  if (typeof navigator === 'undefined') return [];
+  const features: string[] = [];
+  if ((navigator.maxTouchPoints || 0) > 0) {
+    features.push('android.hardware.touchscreen');
+  }
+  if ('mediaDevices' in navigator) {
+    features.push('android.hardware.camera');
+  }
+  if ('geolocation' in navigator) {
+    features.push('android.hardware.location');
+  }
+  return features;
+}
+
+export function getMissingDeviceFields(device: DeviceProfile): ('androidVersion' | 'abi' | 'screenDensity')[] {
+  const missing: ('androidVersion' | 'abi' | 'screenDensity')[] = [];
+  if (!device.isAndroid || !device.apiLevel || device.apiLevel <= 0) {
+    missing.push('androidVersion');
+  }
+  if (!device.abi || device.abi === 'unknown') {
+    missing.push('abi');
+  }
+  if (!device.screenDensity) {
+    missing.push('screenDensity');
+  }
+  return missing;
+}
+
+function selectNearestDensity(deviceDensity: string, availableDensities: string[]): string {
+  const clean = availableDensities.filter((d) => DENSITY_ORDER.includes(d));
+  if (clean.length === 0) return availableDensities[0] || deviceDensity || 'xxhdpi';
+  const norm = (deviceDensity || 'xxhdpi').toLowerCase();
+  if (clean.includes(norm)) return norm;
+  const idx = DENSITY_ORDER.indexOf(norm);
+  if (idx === -1) return clean.includes('xxhdpi') ? 'xxhdpi' : clean[0];
+  let best = clean[0];
+  let bestDist = Infinity;
+  for (const c of clean) {
+    const dist = Math.abs(DENSITY_ORDER.indexOf(c) - idx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = c;
+    }
+  }
+  return best;
+}
+
+function selectBestLanguage(deviceLocale: string, availableLanguages: string[]): string {
+  if (availableLanguages.length === 0) return 'en';
+  const lower = (deviceLocale || 'en').toLowerCase();
+  const base = lower.split(/[-_]/)[0];
+  const exact = availableLanguages.find((l) => l.toLowerCase() === lower);
+  if (exact) return exact;
+  const primary = availableLanguages.find((l) => l.toLowerCase().split(/[-_]/)[0] === base);
+  if (primary) return primary;
+  return availableLanguages.includes('en') ? 'en' : availableLanguages[0];
+}
+
+function inferManufacturer(model: string): string {
+  if (/SM-|Galaxy/i.test(model)) return 'Samsung';
+  if (/Pixel/i.test(model)) return 'Google';
+  if (/OnePlus|CPH/i.test(model)) return 'OnePlus';
+  if (/Xiaomi|Redmi|POCO|Mi /i.test(model)) return 'Xiaomi';
+  if (/moto/i.test(model)) return 'Motorola';
+  return 'Android';
+}
+
 /**
- * Inspects real browser signals without fabricating unsupported hardware fields.
+ * Synchronous initial inspection of real browser signals without fabricating unsupported hardware fields.
  */
 export function detectVisitorDevice(): DeviceProfile {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
@@ -49,12 +119,13 @@ export function detectVisitorDevice(): DeviceProfile {
   const resolution = `${width}x${height}`;
   const density = estimateDensityBucket(dpr);
   const locale = typeof navigator !== 'undefined' ? navigator.language || 'en-US' : 'en-US';
+  const hardwareFeatures = collectBrowserHardwareFeatures();
 
   const browserMatch = ua.match(/(Chrome|Firefox|EdgA|SamsungBrowser|Safari)\/([\d.]+)/i);
   const browserInfo = browserMatch ? `${browserMatch[1]} ${browserMatch[2]}` : 'Web Browser';
 
   if (!isAndroid) {
-    return {
+    const profile: DeviceProfile = {
       deviceName: 'Desktop / Non-Android Browser',
       isAndroid: false,
       androidVersion: 'Not detected',
@@ -66,9 +137,12 @@ export function detectVisitorDevice(): DeviceProfile {
       screenResolution: resolution,
       browserInfo,
       locale,
+      hardwareFeatures,
+      missingFields: ['androidVersion', 'abi'],
       source: 'detected',
       confidence: 'unverified',
     };
+    return profile;
   }
 
   const versionMatch = ua.match(/Android\s+([0-9]+(?:\.[0-9]+)?)/i);
@@ -77,22 +151,15 @@ export function detectVisitorDevice(): DeviceProfile {
 
   const modelMatch = ua.match(/Android\s+[0-9.]+;\s*([^;)]+?)(?:\s+Build\/|[;)])/i);
   const rawModel = modelMatch ? modelMatch[1].trim() : 'Android Device';
+  const manufacturer = inferManufacturer(rawModel);
 
-  let manufacturer = 'Android';
-  if (/SM-|Galaxy/i.test(rawModel)) manufacturer = 'Samsung';
-  else if (/Pixel/i.test(rawModel)) manufacturer = 'Google';
-  else if (/OnePlus|CPH/i.test(rawModel)) manufacturer = 'OnePlus';
-  else if (/Xiaomi|Redmi|POCO|Mi /i.test(rawModel)) manufacturer = 'Xiaomi';
-  else if (/moto/i.test(rawModel)) manufacturer = 'Motorola';
-
-  // Browser UA rarely exposes exact CPU ABI reliably; only map when explicitly present
   let abi: AndroidAbi = 'unknown';
   if (/arm64|aarch64/i.test(ua)) abi = 'arm64-v8a';
   else if (/armeabi-v7a|armv7/i.test(ua)) abi = 'armeabi-v7a';
   else if (/x86_64/i.test(ua)) abi = 'x86_64';
   else if (/i686|x86/i.test(ua)) abi = 'x86';
 
-  return {
+  const profile: DeviceProfile = {
     deviceName: rawModel === 'K' ? `Android ${androidVersion} Device` : rawModel,
     isAndroid: true,
     androidVersion,
@@ -104,14 +171,101 @@ export function detectVisitorDevice(): DeviceProfile {
     screenResolution: resolution,
     browserInfo,
     locale,
+    hardwareFeatures,
     source: 'detected',
     confidence: abi !== 'unknown' && apiLevel > 0 ? 'high' : 'partial',
   };
+  profile.missingFields = getMissingDeviceFields(profile);
+  return profile;
+}
+
+interface NavigatorUaData {
+  platform?: string;
+  mobile?: boolean;
+  getHighEntropyValues?: (
+    hints: string[],
+  ) => Promise<{
+    architecture?: string;
+    bitness?: string;
+    model?: string;
+    platform?: string;
+    platformVersion?: string;
+  }>;
+}
+
+/**
+ * Enhances initial detection using High-Entropy User-Agent Client Hints where supported by the browser.
+ * Still reports any missing fields explicitly instead of guessing.
+ */
+export async function detectVisitorDeviceWithClientHints(): Promise<DeviceProfile> {
+  const base = detectVisitorDevice();
+  if (typeof navigator === 'undefined') return base;
+
+  const uaData = (navigator as unknown as { userAgentData?: NavigatorUaData }).userAgentData;
+  if (!uaData || typeof uaData.getHighEntropyValues !== 'function') {
+    return base;
+  }
+
+  try {
+    const hints = await uaData.getHighEntropyValues([
+      'architecture',
+      'bitness',
+      'model',
+      'platform',
+      'platformVersion',
+    ]);
+
+    const platformIsAndroid =
+      base.isAndroid || (typeof hints.platform === 'string' && /android/i.test(hints.platform));
+    if (!platformIsAndroid) {
+      return base;
+    }
+
+    const platformVer =
+      typeof hints.platformVersion === 'string' && hints.platformVersion.trim()
+        ? hints.platformVersion.trim().split('.').slice(0, 2).join('.')
+        : base.androidVersion;
+    const apiLevel = androidVersionToApi(platformVer) || base.apiLevel;
+
+    const model =
+      typeof hints.model === 'string' && hints.model.trim() && hints.model.trim() !== 'K'
+        ? hints.model.trim()
+        : base.model;
+    const manufacturer = inferManufacturer(model);
+
+    let abi: AndroidAbi = base.abi;
+    const arch = (hints.architecture || '').toLowerCase();
+    const bitness = (hints.bitness || '').trim();
+    if (arch.includes('arm')) {
+      if (bitness === '64') abi = 'arm64-v8a';
+      else if (bitness === '32') abi = 'armeabi-v7a';
+    } else if (arch.includes('x86')) {
+      if (bitness === '64') abi = 'x86_64';
+      else if (bitness === '32') abi = 'x86';
+    }
+
+    const upgraded: DeviceProfile = {
+      ...base,
+      deviceName: model && model !== 'Generic Android (Reduced UA)' ? model : `Android ${platformVer} Device`,
+      isAndroid: true,
+      androidVersion: platformVer || base.androidVersion,
+      apiLevel,
+      manufacturer,
+      model,
+      abi,
+      source: 'client_hints',
+      confidence: abi !== 'unknown' && apiLevel > 0 ? 'high' : 'partial',
+    };
+    upgraded.missingFields = getMissingDeviceFields(upgraded);
+    return upgraded;
+  } catch {
+    return base;
+  }
 }
 
 export const DEVICE_PRESETS: DeviceProfile[] = [
   {
-    deviceName: 'Google Pixel 9 Pro',
+    deviceName: 'Google Pixel 9 Pro (ARM64 · API 35)',
     isAndroid: true,
     androidVersion: '15',
     apiLevel: 35,
@@ -120,149 +274,65 @@ export const DEVICE_PRESETS: DeviceProfile[] = [
     abi: 'arm64-v8a',
     screenDensity: 'xxhdpi',
     screenResolution: '1280x2856',
-    browserInfo: 'Manual Preset',
+    browserInfo: 'Device Profile Preset',
     locale: 'en-US',
+    hardwareFeatures: ['android.hardware.touchscreen', 'android.hardware.camera', 'android.hardware.wifi'],
+    missingFields: [],
     source: 'manual',
     confidence: 'high',
   },
   {
-    deviceName: 'Samsung Galaxy S24 Ultra',
+    deviceName: 'ARM32 Android 10 Phone (armeabi-v7a · es)',
     isAndroid: true,
-    androidVersion: '14',
-    apiLevel: 34,
-    manufacturer: 'Samsung',
-    model: 'SM-S928B',
-    abi: 'arm64-v8a',
-    screenDensity: 'xxxhdpi',
-    screenResolution: '1440x3120',
-    browserInfo: 'Manual Preset',
-    locale: 'en-US',
-    source: 'manual',
-    confidence: 'high',
-  },
-  {
-    deviceName: 'Legacy ARM32 Phone (Android 8.0)',
-    isAndroid: true,
-    androidVersion: '8.0',
-    apiLevel: 26,
-    manufacturer: 'Generic',
-    model: 'ARM32 Device',
+    androidVersion: '10',
+    apiLevel: 29,
+    manufacturer: 'Motorola',
+    model: 'Moto G8 ARM32',
     abi: 'armeabi-v7a',
     screenDensity: 'xhdpi',
-    screenResolution: '720x1280',
-    browserInfo: 'Manual Preset',
-    locale: 'en-US',
+    screenResolution: '720x1560',
+    browserInfo: 'Device Profile Preset',
+    locale: 'es-ES',
+    hardwareFeatures: ['android.hardware.touchscreen', 'android.hardware.wifi'],
+    missingFields: [],
     source: 'manual',
     confidence: 'high',
   },
   {
-    deviceName: 'Android x86_64 Tablet / Emulator',
+    deviceName: 'Android x86_64 Tablet (API 33 · xxxhdpi · de)',
     isAndroid: true,
     androidVersion: '13',
     apiLevel: 33,
     manufacturer: 'Android',
-    model: 'x86_64 Emulator',
+    model: 'x86_64 Tablet',
     abi: 'x86_64',
-    screenDensity: 'xhdpi',
-    screenResolution: '1920x1080',
-    browserInfo: 'Manual Preset',
+    screenDensity: 'xxxhdpi',
+    screenResolution: '2560x1600',
+    browserInfo: 'Device Profile Preset',
+    locale: 'de-DE',
+    hardwareFeatures: ['android.hardware.touchscreen', 'android.hardware.wifi'],
+    missingFields: [],
+    source: 'manual',
+    confidence: 'high',
+  },
+  {
+    deviceName: 'Legacy Android 7.0 Phone (API 24 · ARM32)',
+    isAndroid: true,
+    androidVersion: '7.0',
+    apiLevel: 24,
+    manufacturer: 'Generic',
+    model: 'Legacy Nougat Phone',
+    abi: 'armeabi-v7a',
+    screenDensity: 'hdpi',
+    screenResolution: '720x1280',
+    browserInfo: 'Device Profile Preset',
     locale: 'en-US',
+    hardwareFeatures: ['android.hardware.touchscreen'],
+    missingFields: [],
     source: 'manual',
     confidence: 'high',
   },
 ];
-
-/**
- * Fast client-side compatibility preview mirroring the backend compatibility engine.
- */
-export function evaluateAppQuickCompatibility(
-  app: ApplicationDoc,
-  device: DeviceProfile,
-  artifacts?: ApkArtifactDoc[],
-): CompatibilityResult {
-  const requiredAndroidLabel = `${sdkToAndroidLabel(app.minSdkVersion)} (API ${app.minSdkVersion}+)`;
-  const warnings: string[] = [];
-
-  if (!device.isAndroid && device.source === 'detected') {
-    const fallback = artifacts?.find((a) => a.artifactType === 'universal_apk') || artifacts?.[0] || null;
-    return {
-      compatible: true,
-      status: 'needs_confirmation',
-      recommendedArtifact: fallback,
-      requiredAndroidLabel,
-      abiCompatibility: app.supportedAbis.length > 0 ? app.supportedAbis.join(', ') : 'Universal',
-      requiredComponents: fallback?.splits || [],
-      installMethod: fallback?.artifactType === 'universal_apk' ? 'direct_apk' : 'split_apks_installer',
-      explanation: 'Select your Android device profile to verify exact ABI and OS compatibility.',
-      warnings: ['Desktop browser detected; universal package shown by default.'],
-    };
-  }
-
-  if (device.apiLevel > 0 && device.apiLevel < app.minSdkVersion) {
-    return {
-      compatible: false,
-      status: 'incompatible',
-      recommendedArtifact: null,
-      requiredAndroidLabel,
-      abiCompatibility: app.supportedAbis.join(', ') || 'Universal',
-      requiredComponents: [],
-      installMethod: 'none',
-      explanation: `Requires ${requiredAndroidLabel}; your profile is API ${device.apiLevel}.`,
-      warnings: ['Android OS version below minimum SDK requirement.'],
-    };
-  }
-
-  if (
-    device.abi !== 'unknown' &&
-    app.supportedAbis.length > 0 &&
-    !app.supportedAbis.includes(device.abi) &&
-    !(device.abi === 'arm64-v8a' && app.supportedAbis.includes('armeabi-v7a'))
-  ) {
-    return {
-      compatible: false,
-      status: 'incompatible',
-      recommendedArtifact: null,
-      requiredAndroidLabel,
-      abiCompatibility: `Requires ${app.supportedAbis.join(', ')}`,
-      requiredComponents: [],
-      installMethod: 'none',
-      explanation: `Architecture ${device.abi} is not supported by this bundle (${app.supportedAbis.join(', ')}).`,
-      warnings: ['CPU architecture mismatch.'],
-    };
-  }
-
-  const sorted = artifacts ? [...artifacts].sort((a, b) => b.versionCode - a.versionCode) : [];
-  const universal = sorted.find((a) => a.artifactType === 'universal_apk' || a.abi === 'universal') || null;
-  const exactAbi = device.abi !== 'unknown' ? sorted.find((a) => a.abi === device.abi) || null : null;
-  const chosen =
-    device.abi !== 'unknown' && device.confidence === 'high' && exactAbi
-      ? exactAbi
-      : universal || exactAbi || sorted[0] || null;
-
-  const isFallback = device.abi === 'unknown' || device.apiLevel === 0;
-  if (isFallback) {
-    warnings.push('Confirm device CPU architecture for optimal split APK selection.');
-  }
-
-  return {
-    compatible: true,
-    status: isFallback ? 'compatible_fallback' : 'compatible',
-    recommendedArtifact: chosen,
-    requiredAndroidLabel,
-    abiCompatibility:
-      chosen?.abi === 'universal'
-        ? 'Universal APK'
-        : chosen
-          ? `Matched ${chosen.abi}`
-          : app.supportedAbis.join(', ') || 'Universal',
-    requiredComponents: chosen?.splits || [],
-    installMethod: chosen && chosen.artifactType !== 'universal_apk' ? 'split_apks_installer' : 'direct_apk',
-    explanation: isFallback
-      ? 'Compatible using safe fallback package. Confirm device specs for tailored splits.'
-      : `Compatible with ${device.deviceName} (${device.abi}, API ${device.apiLevel}).`,
-    warnings,
-  };
-}
 
 function densityDpiToBucket(dpi: number): string {
   if (dpi >= 560) return 'xxxhdpi';
@@ -297,7 +367,7 @@ export function parseBundletoolDeviceSpecClient(rawJson: string): DeviceProfile 
   const locales = Array.isArray(parsed.supportedLocales) ? parsed.supportedLocales.map(String) : ['en'];
   const androidLabel = sdkToAndroidLabel(sdkVersion).replace(/^Android\s+/i, '');
 
-  return {
+  const profile: DeviceProfile = {
     deviceName: `Bundletool Profile (API ${sdkVersion}, ${primaryAbi})`,
     isAndroid: true,
     androidVersion: androidLabel,
@@ -309,66 +379,89 @@ export function parseBundletoolDeviceSpecClient(rawJson: string): DeviceProfile 
     screenResolution: `${screenDensityNum} dpi`,
     browserInfo: 'Uploaded bundletool device-spec.json',
     locale: locales[0] || 'en',
+    hardwareFeatures: Array.isArray(parsed.deviceFeatures) ? parsed.deviceFeatures.map(String) : [],
     source: 'bundletool_spec',
-    confidence: 'high',
+    confidence: primaryAbi !== 'unknown' ? 'high' : 'partial',
   };
+  profile.missingFields = getMissingDeviceFields(profile);
+  return profile;
 }
 
 /**
- * Full compatibility engine executed directly in the browser for instant, static-host-safe verdicts.
+ * Fast client-side compatibility check for cards & grids.
+ * Never guesses when Android version or CPU ABI is missing.
+ */
+export function evaluateAppQuickCompatibility(
+  app: ApplicationDoc,
+  device: DeviceProfile,
+  artifacts?: ApkArtifactDoc[],
+): CompatibilityResult {
+  const requiredAndroidLabel = `${sdkToAndroidLabel(app.minSdkVersion)} (API ${app.minSdkVersion}+)`;
+  const missingFields = getMissingDeviceFields(device);
+
+  if (missingFields.length > 0) {
+    return {
+      compatible: false,
+      status: 'needs_confirmation',
+      recommendedArtifact: null,
+      requiredAndroidLabel,
+      abiCompatibility: app.supportedAbis.length > 0 ? app.supportedAbis.join(', ') : 'Architecture-independent',
+      requiredComponents: [],
+      installMethod: 'none',
+      missingDeviceFields: missingFields,
+      explanation:
+        'Device details are incomplete. Specify your Android version and CPU architecture so DroidHub can extract the exact APK package for your device.',
+      warnings: [
+        !device.isAndroid
+          ? 'Desktop or non-Android browser detected — confirm target Android specs before download.'
+          : 'Browser did not expose exact CPU ABI or Android API level — confirm specs rather than guessing.',
+      ],
+    };
+  }
+
+  return evaluateCompatibilityClient(app, artifacts || [], device, true);
+}
+
+/**
+ * Full device-aware compatibility engine executed directly in the browser.
+ * Enforces strict incomplete-spec detection, rejects incompatible devices,
+ * and targets pre-generated split extraction (`master_apks` / `abi_apks`) instead of defaulting to universal APKs.
  */
 export function evaluateCompatibilityClient(
   app: Pick<
     ApplicationDoc,
     'name' | 'minSdkVersion' | 'targetSdkVersion' | 'supportedAbis' | 'supportedDensities' | 'requiredFeatures'
-  >,
+  > & { supportedLanguages?: string[] },
   artifacts: ApkArtifactDoc[],
   device: DeviceProfile,
+  allowMissingArtifactsForPreview = false,
 ): CompatibilityResult {
   const requiredAndroidLabel = `${sdkToAndroidLabel(app.minSdkVersion)} (API ${app.minSdkVersion}+)`;
   const warnings: string[] = [];
+  const missingFields = getMissingDeviceFields(device);
 
-  if (artifacts.length === 0) {
+  if (missingFields.length > 0) {
     return {
       compatible: false,
-      status: 'incompatible',
+      status: 'needs_confirmation',
       recommendedArtifact: null,
       requiredAndroidLabel,
-      abiCompatibility: 'No APK artifacts generated yet',
+      abiCompatibility:
+        app.supportedAbis.length > 0 ? `Supports ${app.supportedAbis.join(', ')}` : 'Architecture-independent',
       requiredComponents: [],
       installMethod: 'none',
-      explanation: 'This application has no downloadable APK packages built yet.',
-      warnings: ['An administrator must upload and process an .aab release before installation is available.'],
-    };
-  }
-
-  const sortedArtifacts = [...artifacts].sort((a, b) => b.versionCode - a.versionCode);
-  const universalArtifact =
-    sortedArtifacts.find((a) => a.artifactType === 'universal_apk' || a.abi === 'universal') || null;
-
-  if (!device.isAndroid && device.source === 'detected') {
-    const fallbackArtifact = universalArtifact || sortedArtifacts[0];
-    return {
-      compatible: Boolean(fallbackArtifact),
-      status: 'needs_confirmation',
-      recommendedArtifact: fallbackArtifact,
-      requiredAndroidLabel,
-      abiCompatibility:
-        app.supportedAbis.length > 0
-          ? `Supports ${app.supportedAbis.join(', ')}`
-          : 'Architecture-independent (universal)',
-      requiredComponents: fallbackArtifact ? fallbackArtifact.splits : [],
-      installMethod: fallbackArtifact?.artifactType === 'universal_apk' ? 'direct_apk' : 'split_apks_installer',
-      explanation:
-        'You are browsing from a non-Android device. Select your target Android device specifications or upload a bundletool device-spec.json to match the optimal APK split.',
+      missingDeviceFields: missingFields,
+      explanation: !device.isAndroid
+        ? 'You are browsing from a non-Android browser. Enter your target Android device specifications or upload a bundletool device-spec.json so DroidHub can extract the exact compatible APK set.'
+        : `Missing required device signals (${missingFields.join(', ')}). Confirm your device profile rather than guessing an incompatible APK.`,
       warnings: [
-        'Automatic Android detection is unavailable on desktop or iOS browsers.',
-        'Defaulting recommendation to the universal package until you confirm your Android device.',
+        'DroidHub does not guess device architecture or serve arbitrary universal APKs when device specifications are incomplete.',
       ],
     };
   }
 
-  if (device.apiLevel > 0 && device.apiLevel < app.minSdkVersion) {
+  // API Level compatibility check
+  if (device.apiLevel < app.minSdkVersion) {
     return {
       compatible: false,
       status: 'incompatible',
@@ -382,85 +475,109 @@ export function evaluateCompatibilityClient(
     };
   }
 
-  if (device.apiLevel === 0) {
-    warnings.push(
-      'Browser did not expose exact Android OS version. Confirm your Android version to guarantee API level compatibility.',
-    );
-  }
-
-  const appRequiresNativeAbi = app.supportedAbis.length > 0;
-  let exactAbiArtifact: ApkArtifactDoc | null = null;
-
-  if (device.abi !== 'unknown') {
-    exactAbiArtifact = sortedArtifacts.find((a) => a.abi === device.abi) || null;
-
-    if (!exactAbiArtifact && device.abi === 'arm64-v8a') {
-      const arm32 = sortedArtifacts.find((a) => a.abi === 'armeabi-v7a') || null;
-      if (arm32) {
-        warnings.push('No native arm64-v8a build found; falling back to 32-bit armeabi-v7a compatibility mode.');
-        exactAbiArtifact = arm32;
-      }
-    }
-
-    if (
-      appRequiresNativeAbi &&
-      !exactAbiArtifact &&
-      !(device.abi === 'arm64-v8a' && app.supportedAbis.includes('armeabi-v7a')) &&
-      !app.supportedAbis.includes(device.abi)
-    ) {
+  // ABI compatibility check
+  let matchedAbi = 'universal';
+  if (app.supportedAbis.length > 0) {
+    if (app.supportedAbis.includes(device.abi)) {
+      matchedAbi = device.abi;
+    } else if (device.abi === 'arm64-v8a' && app.supportedAbis.includes('armeabi-v7a')) {
+      matchedAbi = 'armeabi-v7a';
+      warnings.push('No native arm64-v8a libraries bundled; using 32-bit armeabi-v7a compatibility split.');
+    } else {
       return {
         compatible: false,
         status: 'incompatible',
         recommendedArtifact: null,
         requiredAndroidLabel,
-        abiCompatibility: `Device ABI (${device.abi}) not in supported list (${app.supportedAbis.join(', ')})`,
+        abiCompatibility: `Device ABI (${device.abi}) not supported (${app.supportedAbis.join(', ')})`,
         requiredComponents: [],
         installMethod: 'none',
-        explanation: `Incompatible CPU architecture: ${app.name} ships native binaries for ${app.supportedAbis.join(', ')}, which does not match your device architecture (${device.abi}).`,
-        warnings: ['Native .so libraries cannot run on mismatched CPU instruction sets.'],
+        explanation: `Incompatible CPU architecture: ${app.name} provides native libraries for ${app.supportedAbis.join(', ')}, which cannot run on your ${device.abi} processor.`,
+        warnings: ['Native .so libraries cannot execute on mismatched CPU instruction sets.'],
       };
     }
-  } else {
-    warnings.push(
-      'Browser User-Agent could not reliably detect CPU ABI (arm64-v8a vs armeabi-v7a). Selecting Universal APK for safe compatibility.',
-    );
   }
 
-  const chosenArtifact =
-    device.abi !== 'unknown' && device.confidence === 'high' && exactAbiArtifact
-      ? exactAbiArtifact
-      : universalArtifact || exactAbiArtifact || sortedArtifacts[0];
+  const matchedDensity = selectNearestDensity(device.screenDensity || 'xxhdpi', app.supportedDensities || []);
+  const matchedLanguage = selectBestLanguage(device.locale || 'en', app.supportedLanguages || ['en']);
 
-  const isSplitSet = chosenArtifact.artifactType !== 'universal_apk';
+  if (artifacts.length === 0) {
+    if (allowMissingArtifactsForPreview) {
+      const plannedSplits = [
+        'splits/base-master.apk',
+        ...(matchedAbi !== 'universal' ? [`splits/base-${matchedAbi}.apk`] : []),
+        `splits/base-${matchedDensity}.apk`,
+        `splits/base-${matchedLanguage}.apk`,
+      ];
+      return {
+        compatible: true,
+        status: 'compatible',
+        recommendedArtifact: null,
+        requiredAndroidLabel,
+        abiCompatibility:
+          matchedAbi === 'universal' ? 'Architecture-independent' : `Exact match: ${matchedAbi}`,
+        requiredComponents: plannedSplits,
+        installMethod: matchedAbi !== 'universal' ? 'split_apks_installer' : 'direct_apk',
+        matchedAbi,
+        matchedDensity,
+        matchedLanguage,
+        explanation: `Compatible with ${device.deviceName} (API ${device.apiLevel}, ${matchedAbi}, ${matchedDensity}).`,
+        warnings,
+      };
+    }
 
-  if (
-    device.screenDensity &&
-    app.supportedDensities.length > 0 &&
-    !app.supportedDensities.includes(device.screenDensity) &&
-    !app.supportedDensities.includes('anydpi')
-  ) {
-    warnings.push(
-      `Exact density bucket (${device.screenDensity}) not bundled separately; Android will scale nearest resource density.`,
-    );
+    return {
+      compatible: false,
+      status: 'incompatible',
+      recommendedArtifact: null,
+      requiredAndroidLabel,
+      abiCompatibility: 'No pre-generated APK artifacts found',
+      requiredComponents: [],
+      installMethod: 'none',
+      explanation: 'This application has no pre-generated APK artifacts ready for distribution yet.',
+      warnings: ['An administrator must upload and process an .aab bundle first.'],
+    };
   }
 
-  const isFallback = device.abi === 'unknown' || device.apiLevel === 0 || device.confidence !== 'high';
+  // Always pick from the latest version's pre-generated artifacts
+  const latestCode = Math.max(...artifacts.map((a) => a.versionCode || 0));
+  const latestArtifacts = artifacts.filter((a) => a.versionCode === latestCode);
+  const pool = latestArtifacts.length > 0 ? latestArtifacts : artifacts;
+
+  const masterArtifact = pool.find((a) => a.artifactType === 'master_apks' || a.abi === 'master') || null;
+  const exactAbiArtifact = pool.find((a) => a.artifactType === 'abi_apks' && a.abi === matchedAbi) || null;
+  const universalArtifact = pool.find((a) => a.artifactType === 'universal_apk' || a.abi === 'universal') || null;
+
+  // Prefer Master APK Set -> Exact ABI Split Set -> Universal APK (only if pure Java / no splits exist)
+  const chosenSource = masterArtifact || exactAbiArtifact || universalArtifact || pool[0];
+  const isSplitDelivery = chosenSource.artifactType !== 'universal_apk';
+
+  const plannedComponents = isSplitDelivery
+    ? [
+        'splits/base-master.apk',
+        ...(matchedAbi !== 'universal' ? [`splits/base-${matchedAbi}.apk`] : []),
+        `splits/base-${matchedDensity}.apk`,
+        `splits/base-${matchedLanguage}.apk`,
+      ]
+    : ['universal.apk (standalone single APK)'];
 
   return {
     compatible: true,
-    status: isFallback ? 'compatible_fallback' : 'compatible',
-    recommendedArtifact: chosenArtifact,
+    status: 'compatible',
+    recommendedArtifact: chosenSource,
     requiredAndroidLabel,
     abiCompatibility:
-      chosenArtifact.abi === 'universal'
-        ? 'Universal package (compatible across bundled ABIs)'
-        : `Matched ${chosenArtifact.abi} native split set`,
-    requiredComponents: chosenArtifact.splits,
-    installMethod: isSplitSet ? 'split_apks_installer' : 'direct_apk',
-    explanation: isFallback
-      ? `Compatible via ${chosenArtifact.fileName}. Some browser hardware signals were unavailable, so DroidHub selected a safe compatible package. You can refine your device profile for smaller split downloads.`
-      : `Verified compatible with ${device.deviceName} (API ${device.apiLevel}, ${device.abi}). Recommended package: ${chosenArtifact.fileName}.`,
+      matchedAbi === 'universal'
+        ? 'Architecture-independent package'
+        : `Tailored ${matchedAbi} + ${matchedDensity} + ${matchedLanguage} split extraction`,
+    requiredComponents: plannedComponents,
+    installMethod: isSplitDelivery ? 'split_apks_installer' : 'direct_apk',
+    matchedAbi,
+    matchedDensity,
+    matchedLanguage,
+    explanation: isSplitDelivery
+      ? `Verified compatible with ${device.deviceName} (API ${device.apiLevel}, ${matchedAbi}). DroidHub will extract ONLY your device's required splits (${matchedAbi}, ${matchedDensity}, ${matchedLanguage}) from the pre-generated APK set.`
+      : `Verified compatible with ${device.deviceName} (API ${device.apiLevel}). Standalone single APK ready for direct Android installation.`,
     warnings,
   };
 }
-
