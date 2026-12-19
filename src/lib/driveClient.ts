@@ -371,3 +371,39 @@ export async function downloadDriveFileClient(
   }
   return merged;
 }
+
+/**
+ * Grants read-only link access ("anyone with link") to a pre-generated APK artifact stored
+ * under DroidHub/Generated_APK/ so the DroidHub server can fetch and extract device-specific
+ * splits for zero-login public visitors.
+ *
+ * SECURITY: NEVER call this on files under Original_AAB/ (.aab files must remain strictly private).
+ */
+export async function makeDriveFilePublicReadOnlyClient(
+  token: string,
+  fileId: string,
+): Promise<boolean> {
+  if (!token || !fileId || !/^[a-zA-Z0-9_-]{4,128}$/.test(fileId)) {
+    return false;
+  }
+  try {
+    const res = await fetch(
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}/permissions`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          role: 'reader',
+          type: 'anyone',
+        }),
+      },
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+

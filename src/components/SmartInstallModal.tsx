@@ -21,8 +21,11 @@ import {
   DEVICE_PRESETS,
   evaluateCompatibilityClient,
 } from '../lib/deviceDetector.ts';
-import { downloadDriveFileClient } from '../lib/driveClient.ts';
-import { getCachedDriveToken } from '../lib/firebase.ts';
+import {
+  downloadDriveFileClient,
+  makeDriveFilePublicReadOnlyClient,
+} from '../lib/driveClient.ts';
+import { auth, getCachedDriveToken } from '../lib/firebase.ts';
 import {
   fetchArtifactsForApp,
   fetchPublicArtifactBytes,
@@ -205,6 +208,12 @@ export function SmartInstallModal({
 
       // Step 1: Try server-side bundletool `extract-apks` + 7-point verification (NO login required)
       let serverReachable = true;
+      const cachedDriveToken = getCachedDriveToken();
+      const prepareHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(cachedDriveToken ? { 'X-Drive-Access-Token': cachedDriveToken } : {}),
+      };
+
       try {
         const preparePayload = {
           appId: app.id,
@@ -218,11 +227,11 @@ export function SmartInstallModal({
 
         let prepRes = await fetch('/api/public/prepare-package', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: prepareHeaders,
           body: JSON.stringify(preparePayload),
         });
 
-        // If server disk cache was ephemeral/cold, hydrate from public Firestore generated-APK mirror (no login required!)
+        // If server disk cache & public Drive link were cold, hydrate from public Firestore mirror (no login required!)
         if (prepRes.status === 404) {
           const errBody = (await prepRes.json().catch(() => ({}))) as {
             code?: string;
@@ -238,7 +247,7 @@ export function SmartInstallModal({
             if (publicMirror) {
               prepRes = await fetch('/api/public/prepare-package', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: prepareHeaders,
                 body: JSON.stringify({
                   ...preparePayload,
                   sourceChunksBase64: publicMirror.chunksBase64,
@@ -337,12 +346,39 @@ export function SmartInstallModal({
               (pct) => setProgressPct(35 + Math.round(pct * 0.35)),
             );
             await cacheArtifactBytesLocal(sourceArtifact.sha256, sourceBytes);
+            // Best-effort: enable public read-only delivery on this Generated_APK file ONLY
+            // and warm server cache so future anonymous visitors can download with zero login.
+            if (!sourceArtifact.fileName.toLowerCase().endsWith('.aab')) {
+              void makeDriveFilePublicReadOnlyClient(driveToken, sourceArtifact.driveFileId);
+              void (async () => {
+                try {
+                  const idToken = await auth.currentUser?.getIdToken();
+                  if (idToken && sourceBytes && sourceBytes.byteLength <= 145 * 1024 * 1024) {
+                    const fd = new FormData();
+                    fd.append('localCacheKey', sourceArtifact.localCacheKey);
+                    fd.append('sha256', sourceArtifact.sha256);
+                    fd.append(
+                      'artifact',
+                      new Blob([sourceBytes.slice().buffer], { type: 'application/octet-stream' }),
+                      sourceArtifact.fileName,
+                    );
+                    await fetch('/api/admin/aab/cache-artifact-binary', {
+                      method: 'POST',
+                      headers: { Authorization: `Bearer ${idToken}` },
+                      body: fd,
+                    });
+                  }
+                } catch {
+                  // Ignore cache warming error in static preview
+                }
+              })();
+            }
           }
         }
 
         if (!sourceBytes) {
           throw new Error(
-            'Pre-generated APK set mirror is not yet cached for this legacy listing. Ask an administrator to re-process the .aab release so public device extraction is enabled.',
+            'This release’s pre-generated APK set in Google Drive is still marked private. Open Admin Console → Google Drive and click "Enable Public APK Delivery" (no need to re-upload the .aab).',
           );
         }
 

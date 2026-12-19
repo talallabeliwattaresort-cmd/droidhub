@@ -30,6 +30,7 @@ import {
   getDriveStorageQuotaClient,
   initializeDroidHubRootStructureClient,
   listDriveFoldersClient,
+  makeDriveFilePublicReadOnlyClient,
   verifyDriveFilesClient,
   type DriveFolderItem,
   type DriveQuotaInfo,
@@ -46,6 +47,7 @@ import {
   ensureDefaultCategories,
   fetchAabUploadsAdmin,
   fetchAllApplicationsAdmin,
+  fetchArtifactsForApp,
   fetchAuditLogsAdmin,
   fetchCategories,
   fetchDownloadLogsAdmin,
@@ -292,6 +294,64 @@ export function AdminDashboard({
       await loadAdminWorkspace();
     } catch (err) {
       setDriveError(err instanceof Error ? err.message : 'Failed to verify Drive files.');
+    } finally {
+      setDriveBusy(false);
+    }
+  };
+
+  const handleEnablePublicApkDelivery = async () => {
+    if (!driveAccessToken) {
+      setDriveError('Google Drive session expired. Please sign in again.');
+      return;
+    }
+    setDriveBusy(true);
+    setDriveError(null);
+    setDriveBanner(null);
+    try {
+      // Collect every pre-generated APK Drive file ID (STRICTLY excluding Original_AAB files!)
+      const generatedIds = new Set<string>();
+      for (const df of driveFiles) {
+        if (
+          df.fileRole === 'generated_apk' &&
+          df.driveFileId &&
+          !df.fileName.toLowerCase().endsWith('.aab') &&
+          !df.drivePath.includes('Original_AAB')
+        ) {
+          generatedIds.add(df.driveFileId);
+        }
+      }
+      for (const appItem of apps) {
+        const appArtifacts = await fetchArtifactsForApp(appItem.id).catch(() => []);
+        for (const art of appArtifacts) {
+          if (art.driveFileId && !art.fileName.toLowerCase().endsWith('.aab')) {
+            generatedIds.add(art.driveFileId);
+          }
+        }
+      }
+
+      if (generatedIds.size === 0) {
+        setDriveBanner('No pre-generated APK files found in Google Drive yet.');
+        return;
+      }
+
+      let enabledCount = 0;
+      for (const fileId of generatedIds) {
+        const ok = await makeDriveFilePublicReadOnlyClient(driveAccessToken, fileId);
+        if (ok) enabledCount += 1;
+      }
+
+      await createAuditLog(
+        'PUBLIC_APK_DELIVERY_ENABLED',
+        'google_drive_file',
+        'generated_apk_batch',
+        `Enabled read-only public delivery on ${enabledCount}/${generatedIds.size} pre-generated APK file(s) in Google Drive. All original .aab bundles remain private.`,
+      );
+
+      setDriveBanner(
+        `Public device-specific APK delivery enabled for ${enabledCount} of ${generatedIds.size} pre-generated APK file(s) in Google Drive. All original .aab files remain strictly private.`,
+      );
+    } catch (err) {
+      setDriveError(err instanceof Error ? err.message : 'Failed to enable public APK delivery.');
     } finally {
       setDriveBusy(false);
     }
@@ -744,6 +804,23 @@ export function AdminDashboard({
           {/* 2. APPLICATIONS MANAGEMENT */}
           {section === 'applications' && (
             <div className="space-y-4">
+              {apps.length > 0 && (
+                <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs text-slate-600 dark:text-slate-300">
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">Zero-Login Public Delivery:</span>{' '}
+                    Ensure all pre-generated APK sets in Google Drive are readable by DroidHub&apos;s extraction server (Original <code className="font-mono">.aab</code> bundles stay 100% private).
+                  </div>
+                  <button
+                    type="button"
+                    disabled={driveBusy}
+                    onClick={() => void handleEnablePublicApkDelivery()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    <Cloud className="w-3.5 h-3.5" />
+                    {driveBusy ? 'Enabling...' : 'Enable Public APK Delivery'}
+                  </button>
+                </div>
+              )}
               <div className="rounded-xl bg-white dark:bg-[#121826] border border-slate-200 dark:border-slate-800 overflow-hidden">
                 {apps.length === 0 ? (
                   <div className="p-10 text-center space-y-3">
@@ -1159,18 +1236,29 @@ export function AdminDashboard({
                   <div>
                     <h2 className="text-sm font-display font-bold">Tracked Google Drive Files</h2>
                     <p className="text-xs text-slate-500">
-                      Private files stored under Original_AAB and Generated_APK with SHA-256 tracking.
+                      Original .aab files under Original_AAB remain private; Generated_APK files power zero-login device extraction.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    disabled={driveBusy || driveFiles.length === 0}
-                    onClick={() => void handleVerifyAllDriveFiles()}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
-                  >
-                    <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                    Verify Drive Integrity
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={driveBusy || (driveFiles.length === 0 && apps.length === 0)}
+                      onClick={() => void handleEnablePublicApkDelivery()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Cloud className="w-4 h-4" />
+                      {driveBusy ? 'Syncing...' : 'Enable Public APK Delivery'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={driveBusy || driveFiles.length === 0}
+                      onClick={() => void handleVerifyAllDriveFiles()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                      Verify Drive Integrity
+                    </button>
+                  </div>
                 </div>
 
                 {driveFiles.length === 0 ? (

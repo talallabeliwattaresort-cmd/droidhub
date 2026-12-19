@@ -309,6 +309,9 @@ export async function deleteDriveFile(token: string, fileId: string): Promise<vo
 }
 
 export async function fetchDriveFileBuffer(token: string, fileId: string): Promise<Buffer> {
+  if (!fileId || !/^[a-zA-Z0-9_-]{4,128}$/.test(fileId)) {
+    throw new Error('Invalid Google Drive file ID.');
+  }
   const res = await driveFetch(
     token,
     `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`,
@@ -316,3 +319,120 @@ export async function fetchDriveFileBuffer(token: string, fileId: string): Promi
   const arrayBuf = await res.arrayBuffer();
   return Buffer.from(arrayBuf);
 }
+
+/**
+ * Grants read-only link access ("anyone with link") to a pre-generated APK artifact ONLY.
+ * NEVER call on Original_AAB files.
+ */
+export async function makeDriveFilePublicReadOnly(token: string, fileId: string): Promise<boolean> {
+  if (!token || !fileId || !/^[a-zA-Z0-9_-]{4,128}$/.test(fileId)) {
+    return false;
+  }
+  try {
+    const res = await fetch(
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}/permissions`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          role: 'reader',
+          type: 'anyone',
+        }),
+      },
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fetches a publicly link-shared pre-generated APK artifact from Google Drive without
+ * requiring visitor authentication. Strictly validates fileId format, rejects HTML
+ * login/error responses, enforces a size cap, and leaves SHA-256 verification to the caller.
+ */
+export async function fetchPublicDriveFileBuffer(
+  fileId: string,
+  maxBytes = 160 * 1024 * 1024,
+): Promise<Buffer | null> {
+  if (!fileId || !/^[a-zA-Z0-9_-]{10,128}$/.test(fileId)) {
+    return null;
+  }
+
+  const candidateUrls = [
+    `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`,
+    `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(fileId)}`,
+  ];
+
+  for (const url of candidateUrls) {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 45_000);
+      const res = await fetch(url, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'DroidHub-Server/1.0',
+        },
+      });
+      clearTimeout(timeout);
+
+      if (!res.ok) continue;
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/html')) {
+        // Private file login redirect or unconfirmed warning page
+        continue;
+      }
+
+      const declaredLength = Number(res.headers.get('content-length') || 0);
+      if (declaredLength > maxBytes) {
+        continue;
+      }
+
+      const reader = res.body?.getReader();
+      let buffer: Buffer;
+      if (reader) {
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        let exceeded = false;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            total += value.byteLength;
+            if (total > maxBytes) {
+              exceeded = true;
+              await reader.cancel().catch(() => {});
+              break;
+            }
+            chunks.push(value);
+          }
+        }
+        if (exceeded || total === 0) continue;
+        buffer = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+      } else {
+        const ab = await res.arrayBuffer();
+        if (ab.byteLength === 0 || ab.byteLength > maxBytes) continue;
+        buffer = Buffer.from(ab);
+      }
+
+      // Guard against HTML payloads served without text/html header
+      const head = buffer.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+      if (head.startsWith('<!doctype html') || head.startsWith('<html')) {
+        continue;
+      }
+
+      return buffer;
+    } catch {
+      continue;
+    }
+  }
+
+  return null;
+}
+

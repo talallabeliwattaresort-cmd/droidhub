@@ -12,12 +12,13 @@ import {
 } from 'lucide-react';
 import {
   analyzeAabBytesClient,
+  cacheArtifactBytesLocal,
   createSampleAabFileClient,
-  encodeBytesToBase64Chunks,
   generateArtifactsFromAabClient,
 } from '../lib/aabClientProcessor.ts';
 import {
   ensureNestedDriveFolderPathClient,
+  makeDriveFilePublicReadOnlyClient,
   uploadFileToDriveClient,
 } from '../lib/driveClient.ts';
 import { auth } from '../lib/firebase.ts';
@@ -263,6 +264,9 @@ export function AdminUploadStudio({
         if (!up.sha256Verified) {
           throw new Error(`SHA-256 checksum mismatch after uploading ${art.fileName} to Google Drive.`);
         }
+        // Enable read-only link access ONLY on Generated_APK files (Original_AAB stays strictly private)
+        await makeDriveFilePublicReadOnlyClient(driveAccessToken, up.id);
+        await cacheArtifactBytesLocal(art.sha256, art.bytes).catch(() => {});
         artifactBlobs.set(art.sha256, art.bytes);
         uploadedArtifacts.push({
           artifactType: art.artifactType,
@@ -281,30 +285,33 @@ export function AdminUploadStudio({
         });
       }
 
-      // Best-effort: warm server.ts artifact cache so public visitors get instant server-side bundletool extract-apks
+      // Best-effort: warm server.ts disk cache via binary multipart upload (supports up to 150 MB)
+      // so public visitors get instantaneous server-side bundletool extract-apks without base64 bloat.
       try {
         const idToken = await auth.currentUser?.getIdToken();
         if (idToken) {
-          const toWarm = builtArtifacts
-            .filter((a) => (a.artifactType === 'master_apks' || a.artifactType === 'universal_apk') && a.bytes.byteLength <= 15 * 1024 * 1024)
-            .map((a) => ({
-              localCacheKey: a.localCacheKey,
-              sha256: a.sha256,
-              dataBase64: encodeBytesToBase64Chunks(a.bytes, a.bytes.byteLength + 1)[0] || '',
-            }));
-          if (toWarm.length > 0) {
-            await fetch('/api/admin/aab/cache-artifacts', {
+          const toWarm = builtArtifacts.filter(
+            (a) =>
+              (a.artifactType === 'master_apks' || a.artifactType === 'universal_apk') &&
+              a.bytes.byteLength > 0 &&
+              a.bytes.byteLength <= 145 * 1024 * 1024,
+          );
+          for (const art of toWarm) {
+            const fd = new FormData();
+            fd.append('localCacheKey', art.localCacheKey);
+            fd.append('sha256', art.sha256);
+            fd.append('artifact', new Blob([art.bytes.slice().buffer], { type: 'application/octet-stream' }), art.fileName);
+            await fetch('/api/admin/aab/cache-artifact-binary', {
               method: 'POST',
               headers: {
-                'Content-Type': 'application/json',
                 Authorization: `Bearer ${idToken}`,
               },
-              body: JSON.stringify({ artifacts: toWarm }),
+              body: fd,
             });
           }
         }
       } catch {
-        // Static preview fallback uses Firestore artifact_chunks mirror automatically
+        // Public Google Drive link + Firestore artifact_chunks mirror serve as automatic fallback
       }
 
       const data: ProcessedPayload = {

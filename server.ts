@@ -17,9 +17,11 @@ import {
   deleteDriveFile,
   ensureNestedFolderPath,
   fetchDriveFileBuffer,
+  fetchPublicDriveFileBuffer,
   getDriveStorageQuota,
   initializeDroidHubRootStructure,
   listDriveFolders,
+  makeDriveFilePublicReadOnly,
   uploadFileResumable,
   verifyDriveFiles,
 } from './src/server/driveService.ts';
@@ -133,7 +135,19 @@ const upload = multer({
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '2mb' }));
+  // Apply default 2MB JSON limit globally EXCEPT on large artifact hydration/caching routes
+  // which configure their own route-specific parsers.
+  const defaultJsonParser = express.json({ limit: '2mb' });
+  app.use((req, res, next) => {
+    if (
+      req.path === '/api/public/prepare-package' ||
+      req.path === '/api/admin/aab/cache-artifacts'
+    ) {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   // Baseline security headers
   app.use((_req, res, next) => {
@@ -309,6 +323,8 @@ async function startServer() {
             buffer: artifact.buffer,
             expectedSha256: artifact.sha256,
           });
+          // Grant read-only link access ONLY to pre-generated APK artifacts (NEVER Original_AAB)
+          await makeDriveFilePublicReadOnly(req.driveAccessToken, uploadedArtifact.id);
 
           generatedSummaries.push({
             artifactType: artifact.artifactType,
@@ -377,6 +393,32 @@ async function startServer() {
         res.json({ cachedCount });
       } catch (error) {
         res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to warm server artifact cache.' });
+      }
+    },
+  );
+
+  // Admin: Warm server artifact cache via binary multipart upload (supports up to 150 MB with zero base64 bloat)
+  app.post(
+    '/api/admin/aab/cache-artifact-binary',
+    requireVerifiedAdmin,
+    upload.single('artifact'),
+    (req: AuthenticatedRequest, res) => {
+      try {
+        const localCacheKey = typeof req.body?.localCacheKey === 'string' ? req.body.localCacheKey.trim() : '';
+        const expectedSha256 = typeof req.body?.sha256 === 'string' ? req.body.sha256.trim().toLowerCase() : '';
+        if (!req.file?.buffer || !localCacheKey || !/^[a-f0-9]{64}$/.test(expectedSha256)) {
+          res.status(400).json({ error: 'Invalid binary artifact cache payload.' });
+          return;
+        }
+        const actualSha = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
+        if (actualSha !== expectedSha256) {
+          res.status(409).json({ error: 'Uploaded artifact binary failed SHA-256 verification.' });
+          return;
+        }
+        const saved = saveArtifactToServerCache(localCacheKey, req.file.buffer);
+        res.json({ cached: saved, size: req.file.buffer.length });
+      } catch (error) {
+        res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to store binary artifact in server cache.' });
       }
     },
   );
@@ -502,9 +544,9 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   app.post(
     '/api/public/prepare-package',
-    express.json({ limit: '25mb' }),
+    express.json({ limit: '30mb' }),
     createRateLimiter(30, 60_000),
-    (req, res) => {
+    async (req, res) => {
       try {
         const {
           appSlug,
@@ -555,34 +597,100 @@ async function startServer() {
             : null);
         const universalArt = candidates.find((a) => a.artifactType === 'universal_apk' || a.abi === 'universal') || null;
 
-        const sourceArtifact = masterArt || exactAbiArt || universalArt;
-        if (!sourceArtifact) {
+        const orderedSources = [masterArt, exactAbiArt, universalArt].filter(
+          (a, idx, arr): a is ApkArtifactDoc => Boolean(a) && arr.findIndex((x) => x?.id === a?.id) === idx,
+        );
+        if (orderedSources.length === 0) {
           res.status(404).json({ error: 'No pre-generated APK artifacts found for this release.' });
           return;
         }
 
-        // Load pre-generated artifact buffer from server cache or verified public chunks
+        const primaryArtifact = orderedSources[0];
+        const optionalDriveToken =
+          typeof req.headers['x-drive-access-token'] === 'string'
+            ? req.headers['x-drive-access-token'].trim()
+            : '';
+
+        let sourceArtifact: ApkArtifactDoc = primaryArtifact;
         let sourceBuffer: Buffer | null = null;
-        const cachedPath = resolveArtifactFilePath(sourceArtifact.localCacheKey);
-        if (cachedPath && fs.existsSync(cachedPath)) {
-          sourceBuffer = fs.readFileSync(cachedPath);
-        } else if (Array.isArray(sourceChunksBase64) && sourceChunksBase64.length > 0) {
-          const decoded = Buffer.concat(sourceChunksBase64.map((c) => Buffer.from(String(c), 'base64')));
-          const decodedSha = crypto.createHash('sha256').update(decoded).digest('hex');
-          if (decodedSha.toLowerCase() !== sourceArtifact.sha256.toLowerCase()) {
-            res.status(409).json({ error: 'Supplied artifact mirror failed SHA-256 verification.' });
-            return;
+
+        for (const cand of orderedSources) {
+          // 1. Check server disk cache
+          const cachedPath = resolveArtifactFilePath(cand.localCacheKey);
+          if (cachedPath && fs.existsSync(cachedPath)) {
+            const diskBuf = fs.readFileSync(cachedPath);
+            const diskSha = crypto.createHash('sha256').update(diskBuf).digest('hex');
+            if (diskSha.toLowerCase() === cand.sha256.toLowerCase()) {
+              sourceArtifact = cand;
+              sourceBuffer = diskBuf;
+              break;
+            }
           }
-          sourceBuffer = decoded;
-          saveArtifactToServerCache(sourceArtifact.localCacheKey, decoded);
+
+          // 2. Check supplied public Firestore mirror chunks (matches primary artifact)
+          if (
+            cand.id === primaryArtifact.id &&
+            Array.isArray(sourceChunksBase64) &&
+            sourceChunksBase64.length > 0
+          ) {
+            const decoded = Buffer.concat(sourceChunksBase64.map((c) => Buffer.from(String(c), 'base64')));
+            const decodedSha = crypto.createHash('sha256').update(decoded).digest('hex');
+            if (decodedSha.toLowerCase() !== cand.sha256.toLowerCase()) {
+              res.status(409).json({ error: 'Supplied artifact mirror failed SHA-256 verification.' });
+              return;
+            }
+            sourceArtifact = cand;
+            sourceBuffer = decoded;
+            saveArtifactToServerCache(cand.localCacheKey, decoded);
+            break;
+          }
+
+          // 3. Hydrate directly from Google Drive Generated_APK public read-only link (zero visitor login!)
+          const isGeneratedApk =
+            (cand.artifactType === 'master_apks' ||
+              cand.artifactType === 'abi_apks' ||
+              cand.artifactType === 'universal_apk') &&
+            !cand.fileName.toLowerCase().endsWith('.aab');
+
+          if (isGeneratedApk && cand.driveFileId) {
+            const drivePublicBuf = await fetchPublicDriveFileBuffer(cand.driveFileId);
+            if (drivePublicBuf) {
+              const driveSha = crypto.createHash('sha256').update(drivePublicBuf).digest('hex');
+              if (driveSha.toLowerCase() === cand.sha256.toLowerCase()) {
+                sourceArtifact = cand;
+                sourceBuffer = drivePublicBuf;
+                saveArtifactToServerCache(cand.localCacheKey, drivePublicBuf);
+                break;
+              }
+            }
+
+            // 4. If admin is currently signed in with a Drive token, hydrate & self-heal legacy listing
+            if (optionalDriveToken) {
+              try {
+                const adminDriveBuf = await fetchDriveFileBuffer(optionalDriveToken, cand.driveFileId);
+                const adminSha = crypto.createHash('sha256').update(adminDriveBuf).digest('hex');
+                if (adminSha.toLowerCase() === cand.sha256.toLowerCase()) {
+                  sourceArtifact = cand;
+                  sourceBuffer = adminDriveBuf;
+                  saveArtifactToServerCache(cand.localCacheKey, adminDriveBuf);
+                  // Best-effort: enable public read-only delivery on this Generated_APK file ONLY
+                  // so all future anonymous visitors can extract without admin login.
+                  void makeDriveFilePublicReadOnly(optionalDriveToken, cand.driveFileId);
+                  break;
+                }
+              } catch {
+                // Continue to next candidate
+              }
+            }
+          }
         }
 
         if (!sourceBuffer) {
           res.status(404).json({
             code: 'CACHE_COLD',
-            sourceArtifactId: sourceArtifact.id,
-            sourceArtifactSha256: sourceArtifact.sha256,
-            error: 'Pre-generated APK set is not currently warm on server disk.',
+            sourceArtifactId: primaryArtifact.id,
+            sourceArtifactSha256: primaryArtifact.sha256,
+            error: 'Pre-generated APK set is not currently warm on server disk or publicly readable in Google Drive.',
           });
           return;
         }
@@ -860,7 +968,25 @@ async function startServer() {
         return;
       }
 
-      // 2. If not in local cache, allow streaming directly from private Google Drive if an authorized Drive token is supplied
+      // 2. If not in local cache, hydrate from Google Drive public generated-APK link or authorized Drive token
+      if (session.driveFileId && !safeFileName.toLowerCase().endsWith('.aab')) {
+        const publicBuf = await fetchPublicDriveFileBuffer(session.driveFileId);
+        if (publicBuf) {
+          const computedSha = crypto.createHash('sha256').update(publicBuf).digest('hex');
+          if (computedSha.toLowerCase() === session.sha256.toLowerCase()) {
+            saveArtifactToServerCache(session.localCacheKey, publicBuf);
+            res.setHeader('Content-Type', contentType);
+            res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+            res.setHeader('Content-Length', String(publicBuf.length));
+            res.setHeader('X-Content-SHA256', computedSha);
+            session.status = 'completed';
+            session.downloadsCount += 1;
+            res.send(publicBuf);
+            return;
+          }
+        }
+      }
+
       const driveToken = typeof req.headers['x-drive-token'] === 'string' ? req.headers['x-drive-token'] : '';
       if (driveToken && session.driveFileId) {
         const driveBuffer = await fetchDriveFileBuffer(driveToken, session.driveFileId);
@@ -870,6 +996,7 @@ async function startServer() {
           res.status(409).json({ error: 'SHA-256 integrity verification failed for Google Drive artifact.' });
           return;
         }
+        saveArtifactToServerCache(session.localCacheKey, driveBuffer);
         res.setHeader('Content-Type', contentType);
         res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
         res.setHeader('Content-Length', String(driveBuffer.length));
@@ -883,7 +1010,7 @@ async function startServer() {
       session.status = 'failed';
       res.status(404).json({
         error:
-          'Artifact binary is stored in private Google Drive and not currently warm in the server edge cache. Sign in as administrator to re-hydrate cache or re-upload the AAB.',
+          'Artifact binary is stored in Google Drive and not yet enabled for public delivery. Open Admin Console → Google Drive and click "Enable Public APK Delivery".',
       });
     } catch (error) {
       res.status(500).json({ error: error instanceof Error ? error.message : 'Download stream error.' });
