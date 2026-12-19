@@ -46,6 +46,15 @@ function sanitizeId(raw: string): string {
   return clean || `id_${Date.now()}`;
 }
 
+function sanitizeSlug(raw: string): string {
+  const clean = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return clean || `app-${Date.now()}`;
+}
+
 function makeUniqueId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 9);
   return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, '');
@@ -285,34 +294,50 @@ export async function saveProcessedReleaseToFirestore(params: {
   const user = auth.currentUser;
   if (!user) throw new Error('Administrator sign-in required.');
 
-  const appId = params.existingApp?.id || sanitizeId(`${params.appName}-${params.analysis.packageName.split('.').pop() || 'app'}`);
-  const slug = params.existingApp?.slug || sanitizeId(params.appName);
-  const versionId = makeUniqueId(`v${params.analysis.versionCode}`);
+  const safeName = (params.appName.trim() || params.analysis.applicationLabel || 'Android App').slice(0, 120);
+  const safeDeveloper = (params.developer.trim() || 'Independent Developer').slice(0, 120);
+  const safeCategoryId = sanitizeId(params.categoryId || 'tools');
+  const safeCategoryName = (params.categoryName.trim() || 'Tools').slice(0, 64);
+  const safeVersionName = (params.analysis.versionName || '1.0').trim().slice(0, 64) || '1.0';
+  const safeVersionCode = Math.max(1, Math.round(params.analysis.versionCode || 1));
+  const safeMinSdk = Math.max(1, Math.min(60, Math.round(params.analysis.minSdkVersion || 21)));
+  const safeTargetSdk = Math.max(1, Math.min(60, Math.round(params.analysis.targetSdkVersion || 34)));
+  const safeAppLabel = (params.analysis.applicationLabel || safeName).trim().slice(0, 120) || safeName;
+  const safeAabSha256 = (params.originalAab.sha256 || '').toLowerCase().slice(0, 64);
+  const safeScreenshots = params.screenshots.filter((s) => typeof s === 'string' && s.trim().length > 0).slice(0, 8);
+
+  const appId =
+    params.existingApp?.id ||
+    sanitizeId(`${safeName}-${params.analysis.packageName.split('.').pop() || 'app'}`);
+  const slug = sanitizeSlug(params.existingApp?.slug || safeName);
+  const versionId = makeUniqueId(`v${safeVersionCode}`);
   const uploadId = makeUniqueId('upload');
 
   const universalOrFirst =
     params.artifacts.find((a) => a.artifactType === 'universal_apk') || params.artifacts[0];
-  const latestFileSize = universalOrFirst?.fileSize || params.originalAab.fileSize;
+  const latestFileSize = Math.max(0, universalOrFirst?.fileSize || params.originalAab.fileSize || 0);
 
   const appDocRef = doc(db, 'applications', appId);
   try {
-    if (params.existingApp) {
+    const existingSnap = await getDoc(appDocRef);
+    if (existingSnap.exists()) {
+      const prevData = existingSnap.data() as Partial<ApplicationDoc>;
       await updateDoc(appDocRef, {
-        name: params.appName.trim().slice(0, 120),
-        developer: params.developer.trim().slice(0, 120),
-        categoryId: params.categoryId.slice(0, 64),
-        categoryName: params.categoryName.slice(0, 64),
+        name: safeName,
+        developer: safeDeveloper,
+        categoryId: safeCategoryId,
+        categoryName: safeCategoryName,
         shortDescription: params.shortDescription.trim().slice(0, 220),
         description: params.description.trim().slice(0, 6000),
         iconUrl: params.iconUrl.trim().slice(0, 1000),
-        screenshots: params.screenshots.slice(0, 8),
-        published: params.publishImmediately ? true : params.existingApp.published,
+        screenshots: safeScreenshots,
+        published: params.publishImmediately ? true : Boolean(prevData.published),
         latestVersionId: versionId,
-        latestVersionName: params.analysis.versionName.slice(0, 64),
-        latestVersionCode: params.analysis.versionCode,
+        latestVersionName: safeVersionName,
+        latestVersionCode: safeVersionCode,
         latestFileSize,
-        minSdkVersion: params.analysis.minSdkVersion,
-        targetSdkVersion: params.analysis.targetSdkVersion,
+        minSdkVersion: safeMinSdk,
+        targetSdkVersion: safeTargetSdk,
         supportedAbis: params.analysis.supportedAbis.slice(0, 6),
         supportedDensities: params.analysis.screenDensities.slice(0, 10),
         supportedLanguages: params.analysis.languages.slice(0, 40),
@@ -324,23 +349,23 @@ export async function saveProcessedReleaseToFirestore(params: {
       });
     } else {
       await setDoc(appDocRef, {
-        name: params.appName.trim().slice(0, 120),
+        name: safeName,
         slug,
         packageName: params.analysis.packageName.slice(0, 180),
-        developer: params.developer.trim().slice(0, 120),
-        categoryId: params.categoryId.slice(0, 64),
-        categoryName: params.categoryName.slice(0, 64),
+        developer: safeDeveloper,
+        categoryId: safeCategoryId,
+        categoryName: safeCategoryName,
         shortDescription: params.shortDescription.trim().slice(0, 220),
         description: params.description.trim().slice(0, 6000),
         iconUrl: params.iconUrl.trim().slice(0, 1000),
-        screenshots: params.screenshots.slice(0, 8),
+        screenshots: safeScreenshots,
         published: params.publishImmediately,
         latestVersionId: versionId,
-        latestVersionName: params.analysis.versionName.slice(0, 64),
-        latestVersionCode: params.analysis.versionCode,
+        latestVersionName: safeVersionName,
+        latestVersionCode: safeVersionCode,
         latestFileSize,
-        minSdkVersion: params.analysis.minSdkVersion,
-        targetSdkVersion: params.analysis.targetSdkVersion,
+        minSdkVersion: safeMinSdk,
+        targetSdkVersion: safeTargetSdk,
         supportedAbis: params.analysis.supportedAbis.slice(0, 6),
         supportedDensities: params.analysis.screenDensities.slice(0, 10),
         supportedLanguages: params.analysis.languages.slice(0, 40),
@@ -357,13 +382,6 @@ export async function saveProcessedReleaseToFirestore(params: {
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `applications/${appId}`);
   }
-
-  const safeVersionName = (params.analysis.versionName || '1.0').trim().slice(0, 64) || '1.0';
-  const safeVersionCode = Math.max(1, Math.round(params.analysis.versionCode || 1));
-  const safeMinSdk = Math.max(1, Math.min(60, Math.round(params.analysis.minSdkVersion || 21)));
-  const safeTargetSdk = Math.max(1, Math.min(60, Math.round(params.analysis.targetSdkVersion || 34)));
-  const safeAppLabel = (params.analysis.applicationLabel || params.appName || 'Android App').trim().slice(0, 120) || 'Android App';
-  const safeAabSha256 = (params.originalAab.sha256 || '').toLowerCase().slice(0, 64);
 
   // Mirror ONLY the Master APK Set (or Universal APK if pure-Java with no master set) into public artifact_chunks
   // when <= 10 MB so anonymous public visitors can extract & download even without admin login or warm server disk.
