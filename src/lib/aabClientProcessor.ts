@@ -914,8 +914,8 @@ export async function extractApksForDeviceClient(params: {
   details.push(`Manifest identity verified: ${toc.packageName} (versionCode ${toc.versionCode}).`);
 
   const { device } = params;
-  if (!device.isAndroid || device.apiLevel <= 0 || device.abi === 'unknown') {
-    throw new Error('Incomplete device profile: Android API level and CPU ABI are required before extraction.');
+  if (!device.isAndroid || device.apiLevel <= 0) {
+    throw new Error('Incomplete device profile: Android API level is required before extraction.');
   }
   if (device.apiLevel < toc.minSdkVersion) {
     throw new Error(`Device incompatible: requires API ${toc.minSdkVersion}+, device reports API ${device.apiLevel}.`);
@@ -924,6 +924,9 @@ export async function extractApksForDeviceClient(params: {
   const supportedAbis = toc.supportedAbis || (toc.targetAbi ? [toc.targetAbi] : []);
   let matchedAbi = 'universal';
   if (supportedAbis.length > 0) {
+    if (device.abi === 'unknown') {
+      throw new Error('Incomplete device profile: CPU ABI is required to extract native splits for this package.');
+    }
     if (supportedAbis.includes(device.abi)) {
       matchedAbi = device.abi;
     } else if (device.abi === 'arm64-v8a' && supportedAbis.includes('armeabi-v7a')) {

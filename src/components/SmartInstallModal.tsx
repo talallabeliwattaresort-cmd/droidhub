@@ -84,6 +84,7 @@ export function SmartInstallModal({
   const [statusNote, setStatusNote] = useState('');
   const [progressPct, setProgressPct] = useState(0);
   const [preparedPackage, setPreparedPackage] = useState<PreparedPackageResult | null>(null);
+  const [readyDownloadUrl, setReadyDownloadUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Inline specification form state when visitor's device specs are incomplete
@@ -95,6 +96,32 @@ export function SmartInstallModal({
   const [inlineLocale, setInlineLocale] = useState<string>(device.locale || 'en-US');
 
   const trackedClickKeyRef = useRef<string>('');
+  const blobUrlRef = useRef<string | null>(null);
+  const autoStartAfterConfirmRef = useRef<boolean>(false);
+
+  const revokeBlobUrl = () => {
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+  };
+
+  const triggerDirectDownload = (url: string, fileName: string) => {
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = fileName;
+    anchor.rel = 'noopener noreferrer';
+    document.body.appendChild(anchor);
+    anchor.click();
+    window.setTimeout(() => anchor.remove(), 150);
+  };
+
+  useEffect(() => {
+    if (device.apiLevel > 0) setInlineApi(device.apiLevel);
+    if (device.abi !== 'unknown') setInlineAbi(device.abi);
+    if (device.screenDensity) setInlineDensity(device.screenDensity);
+    if (device.locale) setInlineLocale(device.locale);
+  }, [device]);
 
   useEffect(() => {
     if (!open || !app) return;
@@ -105,6 +132,8 @@ export function SmartInstallModal({
     setStatusNote('');
     setProgressPct(0);
     setPreparedPackage(null);
+    revokeBlobUrl();
+    setReadyDownloadUrl(null);
 
     const run = async () => {
       try {
@@ -165,16 +194,45 @@ export function SmartInstallModal({
   useEffect(() => {
     if (!open) {
       trackedClickKeyRef.current = '';
+      autoStartAfterConfirmRef.current = false;
+      revokeBlobUrl();
+      setReadyDownloadUrl(null);
     }
   }, [open]);
 
-  if (!open || !app) return null;
+  useEffect(() => {
+    return () => {
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+    };
+  }, []);
 
   const sourceArtifact = evaluation?.recommendedArtifact || null;
   const isSplitDelivery = evaluation?.installMethod === 'split_apks_installer';
 
+  useEffect(() => {
+    if (
+      autoStartAfterConfirmRef.current &&
+      open &&
+      app &&
+      !loading &&
+      evaluation?.compatible &&
+      sourceArtifact &&
+      downloadState === 'idle'
+    ) {
+      autoStartAfterConfirmRef.current = false;
+      void handleStartSmartInstall();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, app, loading, evaluation, sourceArtifact, downloadState]);
+
+  if (!open || !app) return null;
+
   const handleApplyInlineDevice = () => {
     const androidLabel = sdkToAndroidLabel(inlineApi).replace(/^Android\s+/i, '');
+    autoStartAfterConfirmRef.current = true;
     onSelectDevice({
       deviceName: `Android ${androidLabel} (${inlineAbi})`,
       isAndroid: true,
@@ -198,8 +256,14 @@ export function SmartInstallModal({
     if (!sourceArtifact || !evaluation?.compatible) return;
     setErrorMsg(null);
     setPreparedPackage(null);
+    revokeBlobUrl();
+    setReadyDownloadUrl(null);
     setDownloadState('extracting');
-    setStatusNote('Selecting compatible splits from pre-generated APK set...');
+    setStatusNote(
+      isSplitDelivery
+        ? 'Selecting compatible splits from pre-generated APK set...'
+        : 'Preparing verified direct APK for your Android device...',
+    );
     setProgressPct(15);
 
     try {
@@ -222,6 +286,7 @@ export function SmartInstallModal({
           packageName: app.packageName,
           versionCode: sourceArtifact.versionCode,
           signingCertSha256: app.signingCertSha256 || sourceArtifact.signingCertSha256 || '',
+          supportedAbis: app.supportedAbis || [],
           artifacts,
           device,
         };
@@ -281,44 +346,43 @@ export function SmartInstallModal({
         }
       }
 
-      // Step 2A: Stream verified package from short-lived server download URL
+      // Step 2A: Trigger native browser download directly from the server-verified signed URL
+      // (avoids JS Blob memory overhead and works reliably on Android Chrome & sandboxed previews)
       if (prepared && prepared.downloadUrl) {
-        setDownloadState('downloading');
-        setStatusNote(`Downloading device-tailored package (${prepared.matchedAbi})...`);
-        setProgressPct(55);
+        setReadyDownloadUrl(prepared.downloadUrl);
+        setProgressPct(100);
+        setStatusNote('Package verified on server — starting direct download...');
+        setDownloadState('completed');
+        triggerDirectDownload(prepared.downloadUrl, prepared.fileName);
 
-        const streamRes = await fetch(prepared.downloadUrl);
-        if (!streamRes.ok) {
-          const errJson = (await streamRes.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || `Download stream failed (${streamRes.status}).`);
-        }
+        void recordPublicAnalyticsEvent({
+          eventType: 'download_success',
+          appId: app.id,
+          appName: app.name,
+          appVersion: app.latestVersionName,
+          versionCode: sourceArtifact.versionCode,
+          selectedAbi: prepared.matchedAbi,
+          androidVersion: device.androidVersion,
+          apiLevel: device.apiLevel,
+          deviceModel: device.model || device.deviceName,
+          artifactName: prepared.fileName,
+          sha256: prepared.sha256,
+          fileSize: prepared.fileSize,
+        });
 
-        const totalLen = Number(streamRes.headers.get('Content-Length') || prepared.fileSize || 0);
-        const reader = streamRes.body?.getReader();
-        if (reader) {
-          const parts: Uint8Array[] = [];
-          let received = 0;
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              parts.push(value);
-              received += value.length;
-              if (totalLen > 0) {
-                setProgressPct(55 + Math.min(35, Math.round((received / totalLen) * 35)));
-              }
-            }
-          }
-          const merged = new Uint8Array(received);
-          let off = 0;
-          for (const p of parts) {
-            merged.set(p, off);
-            off += p.length;
-          }
-          finalBytes = merged;
-        } else {
-          finalBytes = new Uint8Array(await streamRes.arrayBuffer());
-        }
+        void recordVerifiedDownload({
+          app,
+          artifact: {
+            ...sourceArtifact,
+            fileName: prepared.fileName,
+            fileSize: prepared.fileSize,
+            sha256: prepared.sha256,
+            abi: (prepared.matchedAbi as ApkArtifactDoc['abi']) || sourceArtifact.abi,
+          },
+          device,
+          status: 'completed',
+        }).catch(() => {});
+        return;
       }
 
       // Step 2B: Static-preview fallback (NO admin login required — loads public generated-APK set chunks & runs exact extract-apks)
@@ -391,13 +455,8 @@ export function SmartInstallModal({
 
           if (serverStaticOnly && directTarget && directTarget.driveFileId && !directTarget.fileName.toLowerCase().endsWith('.aab')) {
             const directDriveUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(directTarget.driveFileId)}&export=download&confirm=t`;
-            const link = document.createElement('a');
-            link.href = directDriveUrl;
-            link.download = directTarget.fileName;
-            link.rel = 'noopener noreferrer';
-            document.body.appendChild(link);
-            link.click();
-            link.remove();
+            setReadyDownloadUrl(directDriveUrl);
+            triggerDirectDownload(directDriveUrl, directTarget.fileName);
 
             const directPrepared: PreparedPackageResult = {
               compatible: true,
@@ -543,17 +602,14 @@ export function SmartInstallModal({
             ? 'application/vnd.android.package-archive'
             : 'application/zip',
       });
+      revokeBlobUrl();
       const objectUrl = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = objectUrl;
-      anchor.download = prepared.fileName;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+      blobUrlRef.current = objectUrl;
+      setReadyDownloadUrl(objectUrl);
+      triggerDirectDownload(objectUrl, prepared.fileName);
 
       setProgressPct(100);
-      setStatusNote('Package verified and downloaded.');
+      setStatusNote('Package verified — download started! Tap the direct button below if needed.');
       setDownloadState('completed');
 
       // Record anonymous public download_success analytics (ZERO login required!)
@@ -737,8 +793,11 @@ export function SmartInstallModal({
                       <button
                         key={preset.deviceName}
                         type="button"
-                        onClick={() => onSelectDevice(preset)}
-                        className="text-left p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-emerald-500 dark:hover:border-emerald-500 transition-colors"
+                        onClick={() => {
+                          autoStartAfterConfirmRef.current = true;
+                          onSelectDevice(preset);
+                        }}
+                        className="text-left p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-emerald-500 dark:hover:border-emerald-500 transition-colors cursor-pointer"
                       >
                         <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
                           {preset.deviceName}
@@ -824,7 +883,7 @@ export function SmartInstallModal({
                       className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold rounded-full bg-[#161B33] dark:bg-[#6D5CE7] text-white hover:bg-[#262E54] dark:hover:bg-[#7E6FF5] transition-colors cursor-pointer"
                     >
                       <Cpu className="w-3.5 h-3.5" />
-                      Confirm Device Specs
+                      Confirm Specs & Download
                     </button>
                   </div>
                 </div>
@@ -938,6 +997,23 @@ export function SmartInstallModal({
                       <div className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 break-all pt-1">
                         Verified Package SHA-256: {preparedPackage.sha256}
                       </div>
+
+                      {readyDownloadUrl && (
+                        <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800">
+                          <span className="text-[11px] text-slate-600 dark:text-slate-300">
+                            Didn&apos;t start automatically? Tap to save directly to your device:
+                          </span>
+                          <a
+                            href={readyDownloadUrl}
+                            download={preparedPackage.fileName}
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-full bg-emerald-600 hover:bg-emerald-700 text-white transition-colors shadow-xs"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            Save {preparedPackage.fileName}
+                          </a>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -986,34 +1062,48 @@ export function SmartInstallModal({
           >
             Close
           </button>
-          <button
-            type="button"
-            disabled={
-              loading ||
-              !evaluation?.compatible ||
-              !sourceArtifact ||
-              downloadState === 'extracting' ||
-              downloadState === 'downloading' ||
-              downloadState === 'verifying'
-            }
-            onClick={() => void handleStartSmartInstall()}
-            className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold rounded-full bg-[#161B33] dark:bg-[#6D5CE7] text-white hover:bg-[#262E54] dark:hover:bg-[#7E6FF5] transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shadow-[0_10px_24px_-10px_rgba(22,27,51,0.5)] cursor-pointer"
-          >
-            <Download className="w-4 h-4" />
-            {downloadState === 'extracting'
-              ? 'Extracting Splits...'
-              : downloadState === 'downloading'
-                ? 'Downloading...'
-                : downloadState === 'verifying'
-                  ? 'Verifying...'
-                  : downloadState === 'completed'
-                    ? 'Download Verified Package Again'
+          {downloadState === 'completed' && readyDownloadUrl && preparedPackage ? (
+            <a
+              href={readyDownloadUrl}
+              download={preparedPackage.fileName}
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold rounded-full bg-emerald-600 hover:bg-emerald-700 text-white transition-colors whitespace-nowrap shadow-[0_10px_24px_-10px_rgba(5,150,105,0.5)]"
+            >
+              <Download className="w-4 h-4" />
+              {preparedPackage.deliveryType === 'direct_apk' ? 'Download APK Directly' : 'Download APKS Package'}
+            </a>
+          ) : (
+            <button
+              type="button"
+              disabled={
+                loading ||
+                !evaluation?.compatible ||
+                !sourceArtifact ||
+                downloadState === 'extracting' ||
+                downloadState === 'downloading' ||
+                downloadState === 'verifying'
+              }
+              onClick={() => void handleStartSmartInstall()}
+              className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold rounded-full bg-[#161B33] dark:bg-[#6D5CE7] text-white hover:bg-[#262E54] dark:hover:bg-[#7E6FF5] transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shadow-[0_10px_24px_-10px_rgba(22,27,51,0.5)] cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              {downloadState === 'extracting'
+                ? isSplitDelivery
+                  ? 'Extracting Splits...'
+                  : 'Preparing Direct APK...'
+                : downloadState === 'downloading'
+                  ? 'Downloading...'
+                  : downloadState === 'verifying'
+                    ? 'Verifying...'
                     : evaluation?.status === 'needs_confirmation'
                       ? 'Confirm Device Specs First'
                       : evaluation?.status === 'incompatible'
                         ? 'Incompatible Device'
-                        : `Install for ${evaluation?.matchedAbi || device.abi}`}
-          </button>
+                        : !isSplitDelivery || (evaluation?.matchedAbi || device.abi) === 'universal'
+                          ? 'Download Direct APK'
+                          : `Install for ${evaluation?.matchedAbi || device.abi}`}
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -10,7 +10,11 @@ import {
   fetchPublishedApplications,
   fetchUserDeviceProfiles,
 } from './lib/firestoreStore.ts';
-import { detectVisitorDevice, detectVisitorDeviceWithClientHints } from './lib/deviceDetector.ts';
+import {
+  detectVisitorDevice,
+  detectVisitorDeviceWithClientHints,
+  persistDeviceProfile,
+} from './lib/deviceDetector.ts';
 import {
   DEFAULT_CATEGORIES,
   type ApkArtifactDoc,
@@ -64,6 +68,11 @@ export default function App() {
   // Enhance device detection with High-Entropy User-Agent Client Hints where supported
   useEffect(() => {
     let active = true;
+    // Do not override a user-saved manual/bundletool profile
+    if (device.source === 'manual' || device.source === 'bundletool_spec') {
+      userSelectedDeviceRef.current = true;
+      return;
+    }
     detectVisitorDeviceWithClientHints()
       .then((hintedProfile) => {
         if (active && !userSelectedDeviceRef.current) {
@@ -78,6 +87,7 @@ export default function App() {
 
   const handleSelectDevice = useCallback((profile: DeviceProfile) => {
     userSelectedDeviceRef.current = true;
+    persistDeviceProfile(profile);
     setDevice(profile);
   }, []);
 

@@ -553,6 +553,7 @@ async function startServer() {
           packageName,
           versionCode,
           signingCertSha256,
+          supportedAbis,
           artifacts,
           device,
           sourceChunksBase64,
@@ -562,6 +563,7 @@ async function startServer() {
           packageName?: string;
           versionCode?: number;
           signingCertSha256?: string;
+          supportedAbis?: string[];
           artifacts?: ApkArtifactDoc[];
           device?: DeviceProfile;
           sourceChunksBase64?: string[];
@@ -572,32 +574,44 @@ async function startServer() {
           return;
         }
 
-        // Enforce incomplete device specification check rather than guessing
-        if (!device.isAndroid || !device.apiLevel || device.apiLevel <= 0 || device.abi === 'unknown') {
-          res.status(422).json({
-            code: 'INCOMPLETE_DEVICE_PROFILE',
-            error:
-              'Device profile is incomplete. Provide your Android version/API level and CPU ABI (arm64-v8a, armeabi-v7a, x86_64, or x86) so DroidHub can extract the exact compatible APK configuration.',
-          });
-          return;
-        }
-
         // Pick latest version artifacts only
         const latestVersionCode = Number(versionCode) || Math.max(...artifacts.map((a) => a.versionCode || 0));
         const versionArtifacts = artifacts.filter((a) => Number(a.versionCode) === latestVersionCode);
         const candidates = versionArtifacts.length > 0 ? versionArtifacts : artifacts;
 
-        // Prefer Master APK Set (holds all splits for exact bundletool extract-apks),
-        // then matching ABI split set, and ONLY use universal_apk if no split sets exist.
+        const hasNativeAbis =
+          (Array.isArray(supportedAbis) && supportedAbis.length > 0) ||
+          candidates.some((a) => a.artifactType === 'abi_apks');
+
+        // Enforce incomplete device specification check rather than guessing:
+        // Android OS + API level are always required; CPU ABI is required whenever native .so libraries exist.
+        if (!device.isAndroid || !device.apiLevel || device.apiLevel <= 0 || (hasNativeAbis && device.abi === 'unknown')) {
+          res.status(422).json({
+            code: 'INCOMPLETE_DEVICE_PROFILE',
+            error: hasNativeAbis
+              ? 'Device profile is incomplete. Provide your Android version/API level and CPU ABI (arm64-v8a, armeabi-v7a, x86_64, or x86) so DroidHub can extract the exact compatible APK configuration.'
+              : 'Device profile is incomplete. Confirm your Android version/API level so DroidHub can verify compatibility and deliver the direct APK.',
+          });
+          return;
+        }
+
         const masterArt = candidates.find((a) => a.artifactType === 'master_apks' || a.abi === 'master') || null;
         const exactAbiArt =
-          candidates.find((a) => a.artifactType === 'abi_apks' && a.abi === device.abi) ||
-          (device.abi === 'arm64-v8a'
-            ? candidates.find((a) => a.artifactType === 'abi_apks' && a.abi === 'armeabi-v7a') || null
-            : null);
+          device.abi !== 'unknown'
+            ? candidates.find((a) => a.artifactType === 'abi_apks' && a.abi === device.abi) ||
+              (device.abi === 'arm64-v8a'
+                ? candidates.find((a) => a.artifactType === 'abi_apks' && a.abi === 'armeabi-v7a') || null
+                : null)
+            : null;
         const universalArt = candidates.find((a) => a.artifactType === 'universal_apk' || a.abi === 'universal') || null;
 
-        const orderedSources = [masterArt, exactAbiArt, universalArt].filter(
+        // For apps with native ABIs, prefer Master APK Set -> exact ABI split set -> universal fallback.
+        // For architecture-independent pure-Java/Kotlin apps (no native ABIs), prefer direct standalone APK.
+        const rawSources = hasNativeAbis
+          ? [masterArt, exactAbiArt, universalArt]
+          : [universalArt, masterArt];
+
+        const orderedSources = rawSources.filter(
           (a, idx, arr): a is ApkArtifactDoc => Boolean(a) && arr.findIndex((x) => x?.id === a?.id) === idx,
         );
         if (orderedSources.length === 0) {

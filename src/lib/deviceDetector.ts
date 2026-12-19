@@ -107,11 +107,53 @@ function inferManufacturer(model: string): string {
   return 'Android';
 }
 
+function detectAbiFromSignals(ua: string, platform: string): AndroidAbi {
+  const combined = `${ua} ${platform}`;
+  if (/arm64|aarch64|armv8/i.test(combined)) return 'arm64-v8a';
+  if (/armeabi-v7a|armv7/i.test(combined)) return 'armeabi-v7a';
+  if (/x86_64|amd64|x64/i.test(combined)) return 'x86_64';
+  if (/i686|i386|\bx86\b/i.test(combined)) return 'x86';
+  return 'unknown';
+}
+
+const SAVED_DEVICE_STORAGE_KEY = 'droidhub_device_profile_v1';
+
+export function loadSavedDeviceProfile(): DeviceProfile | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(SAVED_DEVICE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as DeviceProfile;
+    if (parsed && parsed.isAndroid && parsed.apiLevel > 0 && parsed.abi) {
+      parsed.missingFields = getMissingDeviceFields(parsed);
+      return parsed;
+    }
+  } catch {
+    // Ignore invalid storage
+  }
+  return null;
+}
+
+export function persistDeviceProfile(profile: DeviceProfile): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (profile.source === 'manual' || profile.source === 'bundletool_spec') {
+      window.localStorage.setItem(SAVED_DEVICE_STORAGE_KEY, JSON.stringify(profile));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 /**
  * Synchronous initial inspection of real browser signals without fabricating unsupported hardware fields.
  */
 export function detectVisitorDevice(): DeviceProfile {
+  const saved = loadSavedDeviceProfile();
+  if (saved) return saved;
+
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const platform = typeof navigator !== 'undefined' ? navigator.platform || '' : '';
   const isAndroid = /Android/i.test(ua);
   const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
   const width = typeof window !== 'undefined' ? Math.round(window.screen.width * dpr) : 1080;
@@ -153,11 +195,7 @@ export function detectVisitorDevice(): DeviceProfile {
   const rawModel = modelMatch ? modelMatch[1].trim() : 'Android Device';
   const manufacturer = inferManufacturer(rawModel);
 
-  let abi: AndroidAbi = 'unknown';
-  if (/arm64|aarch64/i.test(ua)) abi = 'arm64-v8a';
-  else if (/armeabi-v7a|armv7/i.test(ua)) abi = 'armeabi-v7a';
-  else if (/x86_64/i.test(ua)) abi = 'x86_64';
-  else if (/i686|x86/i.test(ua)) abi = 'x86';
+  const abi: AndroidAbi = detectAbiFromSignals(ua, platform);
 
   const profile: DeviceProfile = {
     deviceName: rawModel === 'K' ? `Android ${androidVersion} Device` : rawModel,
@@ -397,7 +435,8 @@ export function evaluateAppQuickCompatibility(
   artifacts?: ApkArtifactDoc[],
 ): CompatibilityResult {
   const requiredAndroidLabel = `${sdkToAndroidLabel(app.minSdkVersion)} (API ${app.minSdkVersion}+)`;
-  const missingFields = getMissingDeviceFields(device);
+  const requiresAbi = app.supportedAbis.length > 0;
+  const missingFields = getMissingDeviceFields(device).filter((f) => (f === 'abi' ? requiresAbi : true));
 
   if (missingFields.length > 0) {
     return {
@@ -424,8 +463,9 @@ export function evaluateAppQuickCompatibility(
 
 /**
  * Full device-aware compatibility engine executed directly in the browser.
- * Enforces strict incomplete-spec detection, rejects incompatible devices,
- * and targets pre-generated split extraction (`master_apks` / `abi_apks`) instead of defaulting to universal APKs.
+ * Enforces strict incomplete-spec detection when native ABIs require hardware confirmation,
+ * rejects incompatible devices, serves direct standalone APKs for pure-Java architecture-independent
+ * apps, and extracts device-specific split sets for native-ABI apps.
  */
 export function evaluateCompatibilityClient(
   app: Pick<
@@ -438,7 +478,8 @@ export function evaluateCompatibilityClient(
 ): CompatibilityResult {
   const requiredAndroidLabel = `${sdkToAndroidLabel(app.minSdkVersion)} (API ${app.minSdkVersion}+)`;
   const warnings: string[] = [];
-  const missingFields = getMissingDeviceFields(device);
+  const requiresAbi = app.supportedAbis.length > 0;
+  const missingFields = getMissingDeviceFields(device).filter((f) => (f === 'abi' ? requiresAbi : true));
 
   if (missingFields.length > 0) {
     return {
@@ -452,10 +493,10 @@ export function evaluateCompatibilityClient(
       installMethod: 'none',
       missingDeviceFields: missingFields,
       explanation: !device.isAndroid
-        ? 'You are browsing from a non-Android browser. Enter your target Android device specifications or upload a bundletool device-spec.json so DroidHub can extract the exact compatible APK set.'
+        ? 'You are browsing from a non-Android browser. Select your target Android device specifications or upload a bundletool device-spec.json to download the exact compatible APK.'
         : `Missing required device signals (${missingFields.join(', ')}). Confirm your device profile rather than guessing an incompatible APK.`,
       warnings: [
-        'DroidHub does not guess device architecture or serve arbitrary universal APKs when device specifications are incomplete.',
+        'DroidHub does not guess CPU architecture when native .so splits require exact ABI matching.',
       ],
     };
   }
@@ -547,9 +588,15 @@ export function evaluateCompatibilityClient(
   const masterArtifact = pool.find((a) => a.artifactType === 'master_apks' || a.abi === 'master') || null;
   const exactAbiArtifact = pool.find((a) => a.artifactType === 'abi_apks' && a.abi === matchedAbi) || null;
   const universalArtifact = pool.find((a) => a.artifactType === 'universal_apk' || a.abi === 'universal') || null;
+  const hasNativeAbiSplits =
+    app.supportedAbis.length > 0 || pool.some((a) => a.artifactType === 'abi_apks');
 
-  // Prefer Master APK Set -> Exact ABI Split Set -> Universal APK (only if pure Java / no splits exist)
-  const chosenSource = masterArtifact || exactAbiArtifact || universalArtifact || pool[0];
+  // For native-ABI apps: strictly prefer Master APK Set -> Exact ABI Split Set for tailored split extraction.
+  // For pure-Java/Kotlin architecture-independent apps (no native ABIs): prefer standalone Universal APK
+  // so Android devices can install the single .apk directly without needing a third-party split installer.
+  const chosenSource = hasNativeAbiSplits
+    ? masterArtifact || exactAbiArtifact || universalArtifact || pool[0]
+    : universalArtifact || masterArtifact || pool[0];
   const isSplitDelivery = chosenSource.artifactType !== 'universal_apk';
 
   const plannedComponents = isSplitDelivery
