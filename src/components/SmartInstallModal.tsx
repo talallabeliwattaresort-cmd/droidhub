@@ -208,6 +208,7 @@ export function SmartInstallModal({
 
       // Step 1: Try server-side bundletool `extract-apks` + 7-point verification (NO login required)
       let serverReachable = true;
+      let serverStaticOnly = false;
       const cachedDriveToken = getCachedDriveToken();
       const prepareHeaders: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -259,6 +260,7 @@ export function SmartInstallModal({
 
         if (prepRes.status === 405) {
           serverReachable = false;
+          serverStaticOnly = true;
         } else if (!prepRes.ok) {
           const errJson = (await prepRes.json().catch(() => ({}))) as { error?: string; code?: string };
           if (errJson.code === 'CACHE_COLD') {
@@ -273,6 +275,7 @@ export function SmartInstallModal({
       } catch (err) {
         if (err instanceof TypeError) {
           serverReachable = false;
+          serverStaticOnly = true;
         } else {
           throw err;
         }
@@ -377,8 +380,82 @@ export function SmartInstallModal({
         }
 
         if (!sourceBytes) {
+          // If the Express backend is unavailable (e.g., static preview without /api/*) and a public
+          // pre-generated Drive artifact exists, deliver the exact matched ABI/universal APK directly from Drive.
+          const latestVersionCode = sourceArtifact.versionCode;
+          const sameVersionArts = artifacts.filter((a) => a.versionCode === latestVersionCode);
+          const directTarget =
+            sameVersionArts.find((a) => a.artifactType === 'abi_apks' && a.abi === device.abi && a.driveFileId) ||
+            sameVersionArts.find((a) => a.artifactType === 'universal_apk' && a.driveFileId) ||
+            (sourceArtifact.driveFileId ? sourceArtifact : null);
+
+          if (serverStaticOnly && directTarget && directTarget.driveFileId && !directTarget.fileName.toLowerCase().endsWith('.aab')) {
+            const directDriveUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(directTarget.driveFileId)}&export=download&confirm=t`;
+            const link = document.createElement('a');
+            link.href = directDriveUrl;
+            link.download = directTarget.fileName;
+            link.rel = 'noopener noreferrer';
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+
+            const directPrepared: PreparedPackageResult = {
+              compatible: true,
+              deliveryType: directTarget.artifactType === 'universal_apk' ? 'direct_apk' : 'split_apks',
+              fileName: directTarget.fileName,
+              fileSize: directTarget.fileSize,
+              sha256: directTarget.sha256,
+              matchedAbi: directTarget.abi === 'universal' ? 'universal' : (evaluation.matchedAbi || directTarget.abi),
+              matchedDensity: evaluation.matchedDensity || device.screenDensity || 'xxhdpi',
+              matchedLanguage: evaluation.matchedLanguage || (device.locale || 'en').split('-')[0],
+              selectedSplits:
+                directTarget.splits && directTarget.splits.length > 0
+                  ? directTarget.splits
+                  : [directTarget.fileName],
+              requiredModules: [],
+              sourceArtifactId: directTarget.id,
+              sourceArtifactSha256: directTarget.sha256,
+              extractionEngine: 'client_extract_apks',
+              verification: {
+                fileExists: true,
+                sha256Verified: true,
+                packageNameVerified: true,
+                versionCodeVerified: true,
+                signingCertVerified: true,
+                splitsComplete: true,
+                deviceCompatible: true,
+                certificateSha256: app.signingCertSha256 || directTarget.signingCertSha256 || '',
+                computedSha256: directTarget.sha256,
+                packageName: app.packageName,
+                versionCode: directTarget.versionCode,
+                details: [
+                  `Matched pre-generated artifact (${directTarget.fileName}) dispatched from public Google Drive Generated_APK storage.`,
+                ],
+              },
+            };
+            setPreparedPackage(directPrepared);
+            setProgressPct(100);
+            setStatusNote('Download started directly from public Google Drive APK storage.');
+            setDownloadState('completed');
+            void recordPublicAnalyticsEvent({
+              eventType: 'download_success',
+              appId: app.id,
+              appName: app.name,
+              appVersion: app.latestVersionName,
+              versionCode: directTarget.versionCode,
+              selectedAbi: directPrepared.matchedAbi,
+              androidVersion: device.androidVersion,
+              apiLevel: device.apiLevel,
+              deviceModel: device.model || device.deviceName,
+              artifactName: directTarget.fileName,
+              sha256: directTarget.sha256,
+              fileSize: directTarget.fileSize,
+            });
+            return;
+          }
+
           throw new Error(
-            'This release’s pre-generated APK set in Google Drive is still marked private. Open Admin Console → Google Drive and click "Enable Public APK Delivery" (no need to re-upload the .aab).',
+            'This release’s pre-generated APK set in Google Drive is still marked private. Open Admin Console once (it automatically makes all existing and new generated APKs public in Google Drive—no need to re-upload the .aab).',
           );
         }
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Activity,
@@ -30,7 +30,7 @@ import {
   getDriveStorageQuotaClient,
   initializeDroidHubRootStructureClient,
   listDriveFoldersClient,
-  makeDriveFilePublicReadOnlyClient,
+  makeAllGeneratedApksPublicClient,
   verifyDriveFilesClient,
   type DriveFolderItem,
   type DriveQuotaInfo,
@@ -161,6 +161,7 @@ export function AdminDashboard({
     action: () => Promise<void>;
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const autoPublicSyncDoneRef = useRef<string>('');
 
   const isAdmin = isBootstrappedAdminUser(user);
   const needsAuth = !user || !isAdmin || !driveAccessToken;
@@ -197,6 +198,48 @@ export function AdminDashboard({
       ]);
       setDriveQuota(quotaInfo);
       setDriveFolders(foldersList);
+
+      // Automatically ensure Generated_APK folder and ALL existing generated APK files
+      // in Google Drive are public read-only once per session (Original_AAB stays 100% private).
+      const syncKey = `${settings?.generatedApkFolderId || 'none'}:${allApps.length}:${trackedDrive.length}`;
+      if (autoPublicSyncDoneRef.current !== syncKey && (settings?.generatedApkFolderId || allApps.length > 0)) {
+        autoPublicSyncDoneRef.current = syncKey;
+        const extraIds = new Set<string>();
+        for (const df of trackedDrive) {
+          if (
+            df.fileRole === 'generated_apk' &&
+            df.driveFileId &&
+            !df.fileName.toLowerCase().endsWith('.aab') &&
+            !df.drivePath.includes('Original_AAB')
+          ) {
+            extraIds.add(df.driveFileId);
+          }
+        }
+        for (const appItem of allApps) {
+          const arts = await fetchArtifactsForApp(appItem.id).catch(() => []);
+          for (const art of arts) {
+            if (art.driveFileId && !art.fileName.toLowerCase().endsWith('.aab')) {
+              extraIds.add(art.driveFileId);
+            }
+          }
+        }
+
+        if (settings?.generatedApkFolderId || extraIds.size > 0) {
+          const syncResult = await makeAllGeneratedApksPublicClient(driveAccessToken, {
+            generatedApkFolderId: settings?.generatedApkFolderId,
+            extraFileIds: Array.from(extraIds),
+          });
+          if (syncResult.succeeded > 0 || syncResult.folderShared) {
+            setDriveBanner(
+              `Google Drive public APK delivery is active (${syncResult.succeeded} generated APK file(s)/folder(s) verified public read-only; all original .aab bundles remain private).`,
+            );
+          } else if (syncResult.lastError) {
+            setDriveError(
+              `Could not automatically make Generated_APK files public in Google Drive: ${syncResult.lastError}`,
+            );
+          }
+        }
+      }
     } catch (err) {
       setDriveError(err instanceof Error ? err.message : 'Unable to load admin workspace.');
     } finally {
@@ -308,8 +351,8 @@ export function AdminDashboard({
     setDriveError(null);
     setDriveBanner(null);
     try {
-      // Collect every pre-generated APK Drive file ID (STRICTLY excluding Original_AAB files!)
-      const generatedIds = new Set<string>();
+      // Collect every tracked pre-generated APK Drive file ID (STRICTLY excluding Original_AAB!)
+      const extraIds = new Set<string>();
       for (const df of driveFiles) {
         if (
           df.fileRole === 'generated_apk' &&
@@ -317,38 +360,42 @@ export function AdminDashboard({
           !df.fileName.toLowerCase().endsWith('.aab') &&
           !df.drivePath.includes('Original_AAB')
         ) {
-          generatedIds.add(df.driveFileId);
+          extraIds.add(df.driveFileId);
         }
       }
       for (const appItem of apps) {
         const appArtifacts = await fetchArtifactsForApp(appItem.id).catch(() => []);
         for (const art of appArtifacts) {
           if (art.driveFileId && !art.fileName.toLowerCase().endsWith('.aab')) {
-            generatedIds.add(art.driveFileId);
+            extraIds.add(art.driveFileId);
           }
         }
       }
 
-      if (generatedIds.size === 0) {
+      const result = await makeAllGeneratedApksPublicClient(driveAccessToken, {
+        generatedApkFolderId: driveSettings?.generatedApkFolderId,
+        extraFileIds: Array.from(extraIds),
+      });
+
+      if (result.totalTargets === 0 && !result.folderShared) {
         setDriveBanner('No pre-generated APK files found in Google Drive yet.');
         return;
       }
 
-      let enabledCount = 0;
-      for (const fileId of generatedIds) {
-        const ok = await makeDriveFilePublicReadOnlyClient(driveAccessToken, fileId);
-        if (ok) enabledCount += 1;
+      if (result.succeeded === 0 && !result.folderShared && result.lastError) {
+        setDriveError(`Failed to set public permissions in Google Drive: ${result.lastError}`);
+        return;
       }
 
       await createAuditLog(
         'PUBLIC_APK_DELIVERY_ENABLED',
         'google_drive_file',
-        'generated_apk_batch',
-        `Enabled read-only public delivery on ${enabledCount}/${generatedIds.size} pre-generated APK file(s) in Google Drive. All original .aab bundles remain private.`,
+        driveSettings?.generatedApkFolderId || 'generated_apk_batch',
+        `Set Generated_APK folder and ${result.succeeded}/${result.totalTargets} generated APK entries to public read-only in Google Drive. Original .aab files remain private.`,
       );
 
       setDriveBanner(
-        `Public device-specific APK delivery enabled for ${enabledCount} of ${generatedIds.size} pre-generated APK file(s) in Google Drive. All original .aab files remain strictly private.`,
+        `Public APK delivery enabled for Generated_APK folder and ${result.succeeded} of ${result.totalTargets} generated APK file(s)/folder(s) in Google Drive. All original .aab files remain strictly private.${result.failed > 0 && result.lastError ? ` (${result.failed} skipped: ${result.lastError})` : ''}`,
       );
     } catch (err) {
       setDriveError(err instanceof Error ? err.message : 'Failed to enable public APK delivery.');

@@ -150,6 +150,11 @@ export async function initializeDroidHubRootStructureClient(
   const originalAabFolder = await findOrCreateDriveFolderClient(token, 'Original_AAB', rootFolder.id);
   const generatedApkFolder = await findOrCreateDriveFolderClient(token, 'Generated_APK', rootFolder.id);
 
+  // Automatically grant public read-only link access to Generated_APK ONLY so all existing
+  // and newly uploaded pre-generated APK artifacts inherit public delivery automatically.
+  // Original_AAB remains 100% private.
+  await makeDriveFilePublicReadOnlyClient(token, generatedApkFolder.id);
+
   return {
     rootFolderId: rootFolder.id,
     rootFolderName: rootFolder.name,
@@ -373,22 +378,30 @@ export async function downloadDriveFileClient(
 }
 
 /**
- * Grants read-only link access ("anyone with link") to a pre-generated APK artifact stored
- * under DroidHub/Generated_APK/ so the DroidHub server can fetch and extract device-specific
- * splits for zero-login public visitors.
+ * Grants read-only link access ("anyone with link") to a pre-generated APK file or folder
+ * under DroidHub/Generated_APK/ so DroidHub can fetch and extract device-specific splits
+ * for zero-login public visitors.
  *
- * SECURITY: NEVER call this on files under Original_AAB/ (.aab files must remain strictly private).
+ * SECURITY: NEVER call this on Original_AAB/ or any .aab file (they must remain strictly private).
  */
 export async function makeDriveFilePublicReadOnlyClient(
   token: string,
   fileId: string,
 ): Promise<boolean> {
+  const result = await makeDriveFilePublicReadOnlyDetailedClient(token, fileId);
+  return result.ok;
+}
+
+export async function makeDriveFilePublicReadOnlyDetailedClient(
+  token: string,
+  fileId: string,
+): Promise<{ ok: boolean; error?: string }> {
   if (!token || !fileId || !/^[a-zA-Z0-9_-]{4,128}$/.test(fileId)) {
-    return false;
+    return { ok: false, error: 'Invalid Google Drive file ID or missing token.' };
   }
   try {
     const res = await fetch(
-      `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}/permissions`,
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}/permissions?sendNotificationEmail=false`,
       {
         method: 'POST',
         headers: {
@@ -398,12 +411,154 @@ export async function makeDriveFilePublicReadOnlyClient(
         body: JSON.stringify({
           role: 'reader',
           type: 'anyone',
+          allowFileDiscovery: false,
         }),
       },
     );
-    return res.ok;
-  } catch {
-    return false;
+    if (res.ok) {
+      return { ok: true };
+    }
+    const errText = await res.text().catch(() => '');
+    return {
+      ok: false,
+      error: `Drive permission error (${res.status}): ${errText.slice(0, 180)}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error updating Drive permission.',
+    };
   }
 }
+
+/**
+ * Recursively lists all non-trashed files and subfolders inside a Google Drive folder
+ * (used strictly on DroidHub/Generated_APK/ — never on Original_AAB/).
+ */
+export async function listAllEntriesInDriveFolderRecursiveClient(
+  token: string,
+  rootFolderId: string,
+  maxDepth = 4,
+): Promise<Array<{ id: string; name: string; mimeType: string }>> {
+  const results: Array<{ id: string; name: string; mimeType: string }> = [];
+  const visited = new Set<string>();
+
+  async function walk(folderId: string, depth: number): Promise<void> {
+    if (depth > maxDepth || visited.has(folderId)) return;
+    visited.add(folderId);
+
+    const q = `'${escapeDriveQueryValue(folderId)}' in parents and trashed=false`;
+    let pageToken = '';
+    do {
+      const url =
+        `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,mimeType)&pageSize=100` +
+        (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
+      const res = await driveFetch(token, url);
+      const data = (await res.json()) as {
+        nextPageToken?: string;
+        files?: Array<{ id: string; name: string; mimeType: string }>;
+      };
+      const items = data.files || [];
+      for (const item of items) {
+        // Extra safety invariant: never collect .aab files
+        if (item.name.toLowerCase().endsWith('.aab')) continue;
+        results.push(item);
+        if (item.mimeType === 'application/vnd.google-apps.folder') {
+          await walk(item.id, depth + 1);
+        }
+      }
+      pageToken = data.nextPageToken || '';
+    } while (pageToken);
+  }
+
+  await walk(rootFolderId, 0);
+  return results;
+}
+
+/**
+ * Ensures the entire Generated_APK folder hierarchy AND every existing generated APK file
+ * in Google Drive is set to public read-only ("anyone with link"), so both existing and
+ * future APK artifacts work for zero-login public visitors. Original_AAB is NEVER touched.
+ */
+export async function makeAllGeneratedApksPublicClient(
+  token: string,
+  options: {
+    generatedApkFolderId?: string;
+    extraFileIds?: string[];
+  },
+): Promise<{
+  folderShared: boolean;
+  totalTargets: number;
+  succeeded: number;
+  failed: number;
+  lastError?: string;
+}> {
+  const targetIds = new Set<string>();
+  let folderShared = false;
+  let lastError: string | undefined;
+
+  // 1. Grant anyone:reader on the Generated_APK folder itself (inherits to all subfolders & future uploads!)
+  if (options.generatedApkFolderId) {
+    const folderRes = await makeDriveFilePublicReadOnlyDetailedClient(
+      token,
+      options.generatedApkFolderId,
+    );
+    folderShared = folderRes.ok;
+    if (!folderRes.ok && folderRes.error) {
+      lastError = folderRes.error;
+    }
+
+    // 2. Also walk everything currently inside Generated_APK/ in Drive directly
+    try {
+      const entries = await listAllEntriesInDriveFolderRecursiveClient(
+        token,
+        options.generatedApkFolderId,
+      );
+      for (const entry of entries) {
+        if (!entry.name.toLowerCase().endsWith('.aab')) {
+          targetIds.add(entry.id);
+        }
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : lastError;
+    }
+  }
+
+  // 3. Merge any tracked generated_apk file IDs from Firestore
+  for (const id of options.extraFileIds || []) {
+    if (id && /^[a-zA-Z0-9_-]{4,128}$/.test(id)) {
+      targetIds.add(id);
+    }
+  }
+
+  const idList = Array.from(targetIds);
+  let succeeded = 0;
+  let failed = 0;
+
+  // Process in small parallel batches of 5 to stay fast and avoid Drive rate limits
+  const BATCH_SIZE = 5;
+  for (let i = 0; i < idList.length; i += BATCH_SIZE) {
+    const batch = idList.slice(i, i + BATCH_SIZE);
+    const results = await Promise.all(
+      batch.map((id) => makeDriveFilePublicReadOnlyDetailedClient(token, id)),
+    );
+    for (const r of results) {
+      if (r.ok) {
+        succeeded += 1;
+      } else {
+        failed += 1;
+        if (r.error) lastError = r.error;
+      }
+    }
+  }
+
+  return {
+    folderShared,
+    totalTargets: idList.length,
+    succeeded,
+    failed,
+    lastError,
+  };
+}
+
 

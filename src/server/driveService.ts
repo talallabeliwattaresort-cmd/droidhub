@@ -150,6 +150,10 @@ export async function initializeDroidHubRootStructure(
   const originalAabFolder = await findOrCreateFolder(token, 'Original_AAB', rootFolder.id);
   const generatedApkFolder = await findOrCreateFolder(token, 'Generated_APK', rootFolder.id);
 
+  // Grant public read-only link access on Generated_APK ONLY so all existing & future
+  // pre-generated APKs inherit public delivery automatically. Original_AAB stays private.
+  await makeDriveFilePublicReadOnly(token, generatedApkFolder.id);
+
   return {
     rootFolderId: rootFolder.id,
     rootFolderName: rootFolder.name,
@@ -321,8 +325,8 @@ export async function fetchDriveFileBuffer(token: string, fileId: string): Promi
 }
 
 /**
- * Grants read-only link access ("anyone with link") to a pre-generated APK artifact ONLY.
- * NEVER call on Original_AAB files.
+ * Grants read-only link access ("anyone with link") to a pre-generated APK file or folder ONLY.
+ * NEVER call on Original_AAB files or folders.
  */
 export async function makeDriveFilePublicReadOnly(token: string, fileId: string): Promise<boolean> {
   if (!token || !fileId || !/^[a-zA-Z0-9_-]{4,128}$/.test(fileId)) {
@@ -330,7 +334,7 @@ export async function makeDriveFilePublicReadOnly(token: string, fileId: string)
   }
   try {
     const res = await fetch(
-      `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}/permissions`,
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}/permissions?sendNotificationEmail=false`,
       {
         method: 'POST',
         headers: {
@@ -340,6 +344,7 @@ export async function makeDriveFilePublicReadOnly(token: string, fileId: string)
         body: JSON.stringify({
           role: 'reader',
           type: 'anyone',
+          allowFileDiscovery: false,
         }),
       },
     );
@@ -349,10 +354,76 @@ export async function makeDriveFilePublicReadOnly(token: string, fileId: string)
   }
 }
 
+async function readResponseBufferCapped(res: Response, maxBytes: number): Promise<Buffer | null> {
+  const declaredLength = Number(res.headers.get('content-length') || 0);
+  if (declaredLength > maxBytes) return null;
+
+  const reader = res.body?.getReader();
+  if (reader) {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+    if (total === 0) return null;
+    return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+  }
+
+  const ab = await res.arrayBuffer();
+  if (ab.byteLength === 0 || ab.byteLength > maxBytes) return null;
+  return Buffer.from(ab);
+}
+
+/**
+ * Extracts Google Drive's virus-scan bypass download URL when Drive serves a large-file
+ * confirmation HTML page (e.g. for public APKs > ~25–100 MB). Strictly restricts target host
+ * to drive.usercontent.google.com or drive.google.com to prevent SSRF.
+ */
+function extractDriveVirusScanConfirmUrl(html: string, fileId: string): string | null {
+  if (!html.includes('download-form') && !html.includes('name="uuid"') && !html.includes('confirm=')) {
+    return null;
+  }
+  const params = new URLSearchParams();
+  params.set('id', fileId);
+  params.set('export', 'download');
+
+  const inputRegex = /<input[^>]+type=["']hidden["'][^>]*>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = inputRegex.exec(html)) !== null) {
+    const tag = match[0];
+    const nameMatch = /name=["']([^"']+)["']/i.exec(tag);
+    const valMatch = /value=["']([^"']*)["']/i.exec(tag);
+    if (nameMatch && valMatch) {
+      const k = nameMatch[1];
+      if (k === 'id' || k === 'export' || k === 'confirm' || k === 'uuid' || k === 'at') {
+        params.set(k, valMatch[1]);
+      }
+    }
+  }
+
+  if (!params.get('confirm')) {
+    params.set('confirm', 't');
+  }
+  if (!params.get('uuid') && !html.includes('download-form')) {
+    return null;
+  }
+  return `https://drive.usercontent.google.com/download?${params.toString()}`;
+}
+
 /**
  * Fetches a publicly link-shared pre-generated APK artifact from Google Drive without
- * requiring visitor authentication. Strictly validates fileId format, rejects HTML
- * login/error responses, enforces a size cap, and leaves SHA-256 verification to the caller.
+ * requiring visitor authentication. Strictly validates fileId format, handles Google Drive's
+ * large-file virus-scan HTML confirmation page, rejects private login pages, enforces a size cap,
+ * and leaves SHA-256 verification to the caller.
  */
 export async function fetchPublicDriveFileBuffer(
   fileId: string,
@@ -370,7 +441,7 @@ export async function fetchPublicDriveFileBuffer(
   for (const url of candidateUrls) {
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 45_000);
+      const timeout = setTimeout(() => controller.abort(), 60_000);
       const res = await fetch(url, {
         method: 'GET',
         redirect: 'follow',
@@ -385,43 +456,35 @@ export async function fetchPublicDriveFileBuffer(
 
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
       if (contentType.includes('text/html')) {
-        // Private file login redirect or unconfirmed warning page
-        continue;
-      }
-
-      const declaredLength = Number(res.headers.get('content-length') || 0);
-      if (declaredLength > maxBytes) {
-        continue;
-      }
-
-      const reader = res.body?.getReader();
-      let buffer: Buffer;
-      if (reader) {
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        let exceeded = false;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            total += value.byteLength;
-            if (total > maxBytes) {
-              exceeded = true;
-              await reader.cancel().catch(() => {});
-              break;
-            }
-            chunks.push(value);
-          }
+        // Check whether this is a Google Drive large-file virus-scan confirmation page
+        const html = await res.text().catch(() => '');
+        const confirmUrl = extractDriveVirusScanConfirmUrl(html, fileId);
+        if (!confirmUrl) {
+          // Private file login page or error page
+          continue;
         }
-        if (exceeded || total === 0) continue;
-        buffer = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
-      } else {
-        const ab = await res.arrayBuffer();
-        if (ab.byteLength === 0 || ab.byteLength > maxBytes) continue;
-        buffer = Buffer.from(ab);
+        const c2 = new AbortController();
+        const t2 = setTimeout(() => c2.abort(), 90_000);
+        const res2 = await fetch(confirmUrl, {
+          method: 'GET',
+          redirect: 'follow',
+          signal: c2.signal,
+          headers: { 'User-Agent': 'DroidHub-Server/1.0' },
+        });
+        clearTimeout(t2);
+        if (!res2.ok) continue;
+        const ct2 = (res2.headers.get('content-type') || '').toLowerCase();
+        if (ct2.includes('text/html')) continue;
+        const buf2 = await readResponseBufferCapped(res2, maxBytes);
+        if (!buf2) continue;
+        const head2 = buf2.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+        if (head2.startsWith('<!doctype html') || head2.startsWith('<html')) continue;
+        return buf2;
       }
 
-      // Guard against HTML payloads served without text/html header
+      const buffer = await readResponseBufferCapped(res, maxBytes);
+      if (!buffer) continue;
+
       const head = buffer.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
       if (head.startsWith('<!doctype html') || head.startsWith('<html')) {
         continue;
@@ -435,4 +498,5 @@ export async function fetchPublicDriveFileBuffer(
 
   return null;
 }
+
 

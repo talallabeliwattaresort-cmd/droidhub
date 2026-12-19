@@ -19,6 +19,7 @@ import {
 import {
   ensureNestedDriveFolderPathClient,
   makeDriveFilePublicReadOnlyClient,
+  makeDriveFilePublicReadOnlyDetailedClient,
   uploadFileToDriveClient,
 } from '../lib/driveClient.ts';
 import { auth } from '../lib/firebase.ts';
@@ -242,6 +243,9 @@ export function AdminUploadStudio({
         driveSettings.generatedApkFolderId,
         [resolvedAppName, analysis.versionName],
       );
+      // Ensure Generated_APK root and version folder are public read-only (Original_AAB stays 100% private)
+      await makeDriveFilePublicReadOnlyClient(driveAccessToken, driveSettings.generatedApkFolderId);
+      await makeDriveFilePublicReadOnlyClient(driveAccessToken, genVersionFolderId);
 
       const uploadedArtifacts: GeneratedArtifactSummary[] = [];
       const artifactBlobs = new Map<string, Uint8Array>();
@@ -264,8 +268,11 @@ export function AdminUploadStudio({
         if (!up.sha256Verified) {
           throw new Error(`SHA-256 checksum mismatch after uploading ${art.fileName} to Google Drive.`);
         }
-        // Enable read-only link access ONLY on Generated_APK files (Original_AAB stays strictly private)
-        await makeDriveFilePublicReadOnlyClient(driveAccessToken, up.id);
+        // Enable public read-only link access ONLY on Generated_APK files (Original_AAB stays strictly private)
+        const pubRes = await makeDriveFilePublicReadOnlyDetailedClient(driveAccessToken, up.id);
+        if (!pubRes.ok && pubRes.error) {
+          console.warn(`Unable to mark ${art.fileName} public in Drive:`, pubRes.error);
+        }
         await cacheArtifactBytesLocal(art.sha256, art.bytes).catch(() => {});
         artifactBlobs.set(art.sha256, art.bytes);
         uploadedArtifacts.push({
