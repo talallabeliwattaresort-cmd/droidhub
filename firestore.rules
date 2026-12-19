@@ -232,11 +232,11 @@ service cloud.firestore {
 
     function isValidArtifactChunk(data, appId) {
       return data.keys().hasAll([
-          'appId', 'artifactSha256', 'chunkIndex', 'totalChunks', 'dataBase64',
+          'appId', 'artifactSha256', 'chunkIndex', 'totalChunks', 'data',
           'createdByUid', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'appId', 'artifactSha256', 'chunkIndex', 'totalChunks', 'dataBase64',
+          'appId', 'artifactSha256', 'chunkIndex', 'totalChunks', 'data',
           'createdByUid', 'createdAt'
         ])
         && data.appId == appId
@@ -244,7 +244,7 @@ service cloud.firestore {
         && data.artifactSha256.matches('^[a-f0-9]{64}$')
         && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex < 30
         && data.totalChunks is number && data.totalChunks >= 1 && data.totalChunks <= 30
-        && isBoundedString(data.dataBase64, 1, 750000)
+        && isBoundedString(data.data, 1, 750000)
         && isValidId(data.createdByUid)
         && data.createdAt is timestamp;
     }

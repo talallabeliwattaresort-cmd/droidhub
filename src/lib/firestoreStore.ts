@@ -358,24 +358,39 @@ export async function saveProcessedReleaseToFirestore(params: {
     handleFirestoreError(err, OperationType.WRITE, `applications/${appId}`);
   }
 
+  const safeVersionName = (params.analysis.versionName || '1.0').trim().slice(0, 64) || '1.0';
+  const safeVersionCode = Math.max(1, Math.round(params.analysis.versionCode || 1));
+  const safeMinSdk = Math.max(1, Math.min(60, Math.round(params.analysis.minSdkVersion || 21)));
+  const safeTargetSdk = Math.max(1, Math.min(60, Math.round(params.analysis.targetSdkVersion || 34)));
+  const safeAppLabel = (params.analysis.applicationLabel || params.appName || 'Android App').trim().slice(0, 120) || 'Android App';
+  const safeAabSha256 = (params.originalAab.sha256 || '').toLowerCase().slice(0, 64);
+
+  // Mirror ONLY the Master APK Set (or Universal APK if pure-Java with no master set) into public artifact_chunks
+  // when <= 10 MB so anonymous public visitors can extract & download even without admin login or warm server disk.
+  const hasMasterArtifact = params.artifacts.some((a) => a.artifactType === 'master_apks');
+  const chunksToPersist: Array<{
+    artifactSha256: string;
+    chunks: string[];
+  }> = [];
+
   // Save Version + Artifacts + Upload Job + Drive File Records
   try {
     const batch = writeBatch(db);
 
     batch.set(doc(db, 'applications', appId, 'versions', versionId), {
       appId,
-      versionName: params.analysis.versionName.slice(0, 64),
-      versionCode: params.analysis.versionCode,
-      minSdkVersion: params.analysis.minSdkVersion,
-      targetSdkVersion: params.analysis.targetSdkVersion,
+      versionName: safeVersionName,
+      versionCode: safeVersionCode,
+      minSdkVersion: safeMinSdk,
+      targetSdkVersion: safeTargetSdk,
       packageName: params.analysis.packageName.slice(0, 180),
-      applicationLabel: params.analysis.applicationLabel.slice(0, 120),
+      applicationLabel: safeAppLabel,
       releaseNotes: params.releaseNotes.trim().slice(0, 3000),
       status: params.publishImmediately ? 'published' : 'ready',
       originalAabDriveFileId: params.originalAab.driveFileId.slice(0, 128),
       originalAabDrivePath: params.originalAab.drivePath.slice(0, 300),
-      originalAabSha256: params.originalAab.sha256,
-      originalAabSize: params.originalAab.fileSize,
+      originalAabSha256: safeAabSha256,
+      originalAabSize: Math.max(0, params.originalAab.fileSize || 0),
       supportedAbis: params.analysis.supportedAbis.slice(0, 6),
       nativeLibraries: params.analysis.nativeLibraries.slice(0, 60),
       screenDensities: params.analysis.screenDensities.slice(0, 10),
@@ -393,31 +408,24 @@ export async function saveProcessedReleaseToFirestore(params: {
     // Track Original AAB in google_drive_files
     const aabDriveDocId = makeUniqueId('gdf_aab');
     batch.set(doc(db, 'google_drive_files', aabDriveDocId), {
-      driveFileId: params.originalAab.driveFileId.slice(0, 128),
-      fileName: params.originalAab.fileName.slice(0, 180),
-      drivePath: params.originalAab.drivePath.slice(0, 300),
+      driveFileId: (params.originalAab.driveFileId || 'local').slice(0, 128),
+      fileName: (params.originalAab.fileName || 'app.aab').slice(0, 180),
+      drivePath: (params.originalAab.drivePath || '/DroidHub/Original_AAB').slice(0, 300),
       fileRole: 'original_aab',
       appId,
-      appName: params.appName.trim().slice(0, 120),
-      versionName: params.analysis.versionName.slice(0, 64),
-      fileSize: params.originalAab.fileSize,
-      sha256: params.originalAab.sha256,
+      appName: (params.appName.trim() || safeAppLabel).slice(0, 120),
+      versionName: safeVersionName,
+      fileSize: Math.max(0, params.originalAab.fileSize || 0),
+      sha256: safeAabSha256,
       syncStatus: 'synced',
       lastVerifiedAt: serverTimestamp(),
       createdByUid: user.uid,
       createdAt: serverTimestamp(),
     });
 
-    // Mirror ONLY the Master APK Set (or Universal APK if pure-Java with no master set) into public artifact_chunks
-    // when <= 10 MB so anonymous public visitors can extract & download even without admin login or warm server disk.
-    const hasMasterArtifact = params.artifacts.some((a) => a.artifactType === 'master_apks');
-    const chunksToPersist: Array<{
-      artifactSha256: string;
-      chunks: string[];
-    }> = [];
-
     for (const art of params.artifacts) {
       const artifactId = makeUniqueId(`art_${art.abi}`);
+      const artSha256 = (art.sha256 || '').toLowerCase().slice(0, 64);
       const shouldMirror =
         (art.artifactType === 'master_apks' || (!hasMasterArtifact && art.artifactType === 'universal_apk')) &&
         params.artifactBlobs?.has(art.sha256);
@@ -431,7 +439,7 @@ export async function saveProcessedReleaseToFirestore(params: {
           if (encodedChunks.length > 0 && encodedChunks.length <= 24) {
             hasPublicMirror = true;
             publicChunkCount = encodedChunks.length;
-            chunksToPersist.push({ artifactSha256: art.sha256, chunks: encodedChunks });
+            chunksToPersist.push({ artifactSha256: artSha256, chunks: encodedChunks });
           }
         }
       }
@@ -439,22 +447,22 @@ export async function saveProcessedReleaseToFirestore(params: {
       batch.set(doc(db, 'applications', appId, 'artifacts', artifactId), {
         appId,
         versionId,
-        versionName: params.analysis.versionName.slice(0, 64),
-        versionCode: params.analysis.versionCode,
+        versionName: safeVersionName,
+        versionCode: safeVersionCode,
         artifactType: art.artifactType,
         abi: art.abi,
         densities: art.densities.slice(0, 10),
         languages: art.languages.slice(0, 40),
-        minSdkVersion: params.analysis.minSdkVersion,
-        targetSdkVersion: params.analysis.targetSdkVersion,
-        fileName: art.fileName.slice(0, 180),
-        fileSize: art.fileSize,
-        sha256: art.sha256,
-        driveFileId: art.driveFileId.slice(0, 128),
-        drivePath: art.drivePath.slice(0, 300),
-        localCacheKey: art.localCacheKey.slice(0, 128),
+        minSdkVersion: safeMinSdk,
+        targetSdkVersion: safeTargetSdk,
+        fileName: (art.fileName || 'package.apks').slice(0, 180),
+        fileSize: Math.max(0, art.fileSize || 0),
+        sha256: artSha256,
+        driveFileId: (art.driveFileId || '').slice(0, 128),
+        drivePath: (art.drivePath || '').slice(0, 300),
+        localCacheKey: (art.localCacheKey || '').slice(0, 128),
         splits: art.splits.slice(0, 60),
-        signatureStatus: art.signatureStatus.slice(0, 180),
+        signatureStatus: (art.signatureStatus || '').slice(0, 180),
         signingCertSha256: (art.signingCertSha256 || params.analysis.signingInfo.certificateSha256 || '').slice(0, 64),
         hasPublicMirror,
         publicChunkCount,
@@ -464,15 +472,15 @@ export async function saveProcessedReleaseToFirestore(params: {
 
       const artDriveDocId = makeUniqueId('gdf_apk');
       batch.set(doc(db, 'google_drive_files', artDriveDocId), {
-        driveFileId: art.driveFileId.slice(0, 128),
-        fileName: art.fileName.slice(0, 180),
-        drivePath: art.drivePath.slice(0, 300),
+        driveFileId: (art.driveFileId || 'local').slice(0, 128),
+        fileName: (art.fileName || 'package.apks').slice(0, 180),
+        drivePath: (art.drivePath || '/DroidHub/Generated_APK').slice(0, 300),
         fileRole: 'generated_apk',
         appId,
-        appName: params.appName.trim().slice(0, 120),
-        versionName: params.analysis.versionName.slice(0, 64),
-        fileSize: art.fileSize,
-        sha256: art.sha256,
+        appName: (params.appName.trim() || safeAppLabel).slice(0, 120),
+        versionName: safeVersionName,
+        fileSize: Math.max(0, art.fileSize || 0),
+        sha256: artSha256,
         syncStatus: 'synced',
         lastVerifiedAt: serverTimestamp(),
         createdByUid: user.uid,
@@ -482,15 +490,15 @@ export async function saveProcessedReleaseToFirestore(params: {
 
     batch.set(doc(db, 'aab_uploads', uploadId), {
       appId,
-      appName: params.appName.trim().slice(0, 120),
-      fileName: params.originalAab.fileName.slice(0, 180),
-      fileSize: params.originalAab.fileSize,
-      sha256: params.originalAab.sha256,
+      appName: (params.appName.trim() || safeAppLabel).slice(0, 120),
+      fileName: (params.originalAab.fileName || 'app.aab').slice(0, 180),
+      fileSize: Math.max(0, params.originalAab.fileSize || 0),
+      sha256: safeAabSha256,
       packageName: params.analysis.packageName.slice(0, 180),
-      versionName: params.analysis.versionName.slice(0, 64),
-      versionCode: params.analysis.versionCode,
+      versionName: safeVersionName,
+      versionCode: safeVersionCode,
       status: 'completed',
-      driveFileId: params.originalAab.driveFileId.slice(0, 128),
+      driveFileId: (params.originalAab.driveFileId || '').slice(0, 128),
       artifactsGenerated: params.artifacts.length,
       errorMessage: '',
       createdByUid: user.uid,
@@ -499,26 +507,45 @@ export async function saveProcessedReleaseToFirestore(params: {
     });
 
     await batch.commit();
-
-    // Persist public generated-APK chunks outside the primary metadata batch to stay safely within write limits
-    for (const item of chunksToPersist) {
-      const chunkBatch = writeBatch(db);
-      item.chunks.forEach((b64, idx) => {
-        const chunkDocId = `${item.artifactSha256.slice(0, 24)}_c${idx}`;
-        chunkBatch.set(doc(db, 'applications', appId, 'artifact_chunks', chunkDocId), {
-          appId,
-          artifactSha256: item.artifactSha256,
-          chunkIndex: idx,
-          totalChunks: item.chunks.length,
-          data: b64,
-          createdByUid: user.uid,
-          createdAt: serverTimestamp(),
-        });
-      });
-      await chunkBatch.commit();
-    }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `applications/${appId}/versions/${versionId}`);
+  }
+
+  // Persist public generated-APK chunks in safe 5-chunk mini-batches (~3.2 MB max/batch)
+  // Skipping already-mirrored hashes preserves chunk immutability (allow update: if false).
+  try {
+    for (const item of chunksToPersist) {
+      const existingSnap = await getDocs(
+        query(
+          collection(db, 'applications', appId, 'artifact_chunks'),
+          where('artifactSha256', '==', item.artifactSha256),
+          limit(1),
+        ),
+      );
+      if (!existingSnap.empty) continue;
+
+      const CHUNKS_PER_BATCH = 5;
+      for (let start = 0; start < item.chunks.length; start += CHUNKS_PER_BATCH) {
+        const chunkBatch = writeBatch(db);
+        const slice = item.chunks.slice(start, start + CHUNKS_PER_BATCH);
+        slice.forEach((b64, offset) => {
+          const idx = start + offset;
+          const chunkDocId = `${item.artifactSha256.slice(0, 24)}_c${idx}`;
+          chunkBatch.set(doc(db, 'applications', appId, 'artifact_chunks', chunkDocId), {
+            appId,
+            artifactSha256: item.artifactSha256,
+            chunkIndex: idx,
+            totalChunks: item.chunks.length,
+            data: b64,
+            createdByUid: user.uid,
+            createdAt: serverTimestamp(),
+          });
+        });
+        await chunkBatch.commit();
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `applications/${appId}/artifact_chunks`);
   }
 
   await createAuditLog(
