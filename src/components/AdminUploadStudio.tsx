@@ -11,17 +11,8 @@ import {
   Upload,
 } from 'lucide-react';
 import {
-  analyzeAabBytesClient,
-  cacheArtifactBytesLocal,
   createSampleAabFileClient,
-  generateArtifactsFromAabClient,
 } from '../lib/aabClientProcessor.ts';
-import {
-  ensureNestedDriveFolderPathClient,
-  makeDriveFilePublicReadOnlyClient,
-  makeDriveFilePublicReadOnlyDetailedClient,
-  uploadFileToDriveClient,
-} from '../lib/driveClient.ts';
 import { auth } from '../lib/firebase.ts';
 import { recordFailedAabUpload, saveProcessedReleaseToFirestore } from '../lib/firestoreStore.ts';
 import {
@@ -55,7 +46,7 @@ interface ProcessedPayload {
     sha256Verified: boolean;
   };
   artifacts: GeneratedArtifactSummary[];
-  artifactBlobs: Map<string, Uint8Array>;
+  artifactBlobs?: Map<string, Uint8Array>;
 }
 
 const SAMPLE_PRESETS = [
@@ -211,128 +202,54 @@ export function AdminUploadStudio({
     setValidationError(null);
     setSuccessNotice(null);
     setProcessed(null);
-    setProcessingStep('Step 1/4: Validating .aab structure, computing SHA-256, and inspecting manifest...');
+    setProcessingStep(
+      'Step 1/3: Uploading .aab to DroidHub compiler, running Google bundletool + aapt2 binary compilation & v1/v2/v3 APK signing...',
+    );
 
     try {
-      const bytes = new Uint8Array(await selectedFile.arrayBuffer());
-      const { analysis, zip } = await analyzeAabBytesClient(bytes, selectedFile.name);
-      const resolvedAppName = appName.trim() || analysis.applicationLabel || selectedFile.name.replace(/\.aab$/i, '');
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) {
+        throw new Error('Admin authentication session expired. Please sign in again.');
+      }
 
-      setProcessingStep(`Step 2/4: Uploading original ${selectedFile.name} to Google Drive (Original_AAB)...`);
-      const origVersionFolderId = await ensureNestedDriveFolderPathClient(
-        driveAccessToken,
-        driveSettings.originalAabFolderId,
-        [resolvedAppName, analysis.versionName],
-      );
-      const uploadedOrig = await uploadFileToDriveClient(driveAccessToken, {
-        parentFolderId: origVersionFolderId,
-        fileName: selectedFile.name,
-        mimeType: 'application/octet-stream',
-        bytes,
-        expectedSha256: analysis.sha256,
-      });
-
-      setProcessingStep('Step 3/4: Pre-generating Master Split Set (all ABIs, densities, languages), per-ABI sets & Universal APK...');
-      const builtArtifacts = await generateArtifactsFromAabClient(zip, analysis, resolvedAppName);
+      const formData = new FormData();
+      formData.append('aabFile', selectedFile, selectedFile.name);
+      formData.append('appName', appName.trim());
+      formData.append('originalAabFolderId', driveSettings.originalAabFolderId);
+      formData.append('generatedApkFolderId', driveSettings.generatedApkFolderId);
 
       setProcessingStep(
-        `Step 4/4: Uploading ${builtArtifacts.length} pre-generated APK artifact(s) to Google Drive (Generated_APK)...`,
+        `Step 2/3: Running official Google bundletool build-apks for ${selectedFile.name} & syncing to Google Drive (Original_AAB private, Generated_APK public)...`,
       );
-      const genVersionFolderId = await ensureNestedDriveFolderPathClient(
-        driveAccessToken,
-        driveSettings.generatedApkFolderId,
-        [resolvedAppName, analysis.versionName],
-      );
-      // Ensure Generated_APK root and version folder are public read-only (Original_AAB stays 100% private)
-      await makeDriveFilePublicReadOnlyClient(driveAccessToken, driveSettings.generatedApkFolderId);
-      await makeDriveFilePublicReadOnlyClient(driveAccessToken, genVersionFolderId);
 
-      const uploadedArtifacts: GeneratedArtifactSummary[] = [];
-      const artifactBlobs = new Map<string, Uint8Array>();
+      const response = await fetch('/api/admin/aab/process', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'X-Drive-Access-Token': driveAccessToken,
+        },
+        body: formData,
+      });
 
-      for (let i = 0; i < builtArtifacts.length; i++) {
-        const art = builtArtifacts[i];
-        setProcessingStep(
-          `Step 4/4: Uploading artifact ${i + 1}/${builtArtifacts.length} (${art.fileName}) to Google Drive...`,
+      const payload = (await response.json().catch(() => ({}))) as {
+        error?: string;
+        analysis?: AabAnalysisResult;
+        originalAab?: ProcessedPayload['originalAab'];
+        artifacts?: GeneratedArtifactSummary[];
+      };
+
+      if (!response.ok || !payload.analysis || !payload.originalAab || !Array.isArray(payload.artifacts)) {
+        throw new Error(
+          payload.error || `Server Google bundletool processing failed (HTTP ${response.status}).`,
         );
-        const up = await uploadFileToDriveClient(driveAccessToken, {
-          parentFolderId: genVersionFolderId,
-          fileName: art.fileName,
-          mimeType:
-            art.artifactType === 'universal_apk'
-              ? 'application/vnd.android.package-archive'
-              : 'application/zip',
-          bytes: art.bytes,
-          expectedSha256: art.sha256,
-        });
-        if (!up.sha256Verified) {
-          throw new Error(`SHA-256 checksum mismatch after uploading ${art.fileName} to Google Drive.`);
-        }
-        // Enable public read-only link access ONLY on Generated_APK files (Original_AAB stays strictly private)
-        const pubRes = await makeDriveFilePublicReadOnlyDetailedClient(driveAccessToken, up.id);
-        if (!pubRes.ok && pubRes.error) {
-          console.warn(`Unable to mark ${art.fileName} public in Drive:`, pubRes.error);
-        }
-        await cacheArtifactBytesLocal(art.sha256, art.bytes).catch(() => {});
-        artifactBlobs.set(art.sha256, art.bytes);
-        uploadedArtifacts.push({
-          artifactType: art.artifactType,
-          abi: art.abi,
-          densities: art.densities,
-          languages: art.languages,
-          fileName: art.fileName,
-          fileSize: art.fileSize,
-          sha256: art.sha256,
-          localCacheKey: art.localCacheKey,
-          splits: art.splits,
-          signatureStatus: art.signatureStatus,
-          signingCertSha256: art.signingCertSha256,
-          driveFileId: up.id,
-          drivePath: `${driveSettings.rootFolderName}/Generated_APK/${resolvedAppName}/${analysis.versionName}/${art.fileName}`,
-        });
       }
 
-      // Best-effort: warm server.ts disk cache via binary multipart upload (supports up to 150 MB)
-      // so public visitors get instantaneous server-side bundletool extract-apks without base64 bloat.
-      try {
-        const idToken = await auth.currentUser?.getIdToken();
-        if (idToken) {
-          const toWarm = builtArtifacts.filter(
-            (a) =>
-              (a.artifactType === 'master_apks' || a.artifactType === 'universal_apk') &&
-              a.bytes.byteLength > 0 &&
-              a.bytes.byteLength <= 145 * 1024 * 1024,
-          );
-          for (const art of toWarm) {
-            const fd = new FormData();
-            fd.append('localCacheKey', art.localCacheKey);
-            fd.append('sha256', art.sha256);
-            fd.append('artifact', new Blob([art.bytes.slice().buffer], { type: 'application/octet-stream' }), art.fileName);
-            await fetch('/api/admin/aab/cache-artifact-binary', {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${idToken}`,
-              },
-              body: fd,
-            });
-          }
-        }
-      } catch {
-        // Public Google Drive link + Firestore artifact_chunks mirror serve as automatic fallback
-      }
+      setProcessingStep('Step 3/3: Verified binary AXML, uncompressed resources.arsc & APK Signature Scheme v1/v2/v3.');
 
       const data: ProcessedPayload = {
-        analysis,
-        originalAab: {
-          driveFileId: uploadedOrig.id,
-          drivePath: `${driveSettings.rootFolderName}/Original_AAB/${resolvedAppName}/${analysis.versionName}/${selectedFile.name}`,
-          fileName: selectedFile.name,
-          fileSize: analysis.fileSize,
-          sha256: analysis.sha256,
-          sha256Verified: uploadedOrig.sha256Verified,
-        },
-        artifacts: uploadedArtifacts,
-        artifactBlobs,
+        analysis: payload.analysis,
+        originalAab: payload.originalAab,
+        artifacts: payload.artifacts,
       };
 
       setProcessed(data);

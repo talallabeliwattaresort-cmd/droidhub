@@ -8,11 +8,15 @@ import { createServer as createViteServer } from 'vite';
 import { requireVerifiedAdmin, type AuthenticatedRequest } from './src/server/firebaseAdmin.ts';
 import { analyzeAabBuffer, createSampleAabBuffer } from './src/server/aabAnalyzer.ts';
 import {
-  extractApksForDeviceServer,
-  generateArtifactsFromAab,
   resolveArtifactFilePath,
   saveArtifactToServerCache,
 } from './src/server/apkGenerator.ts';
+import {
+  buildApksWithBundletool,
+  extractApksWithBundletool,
+  isOfficialBundletoolApks,
+  verifyCompiledApkBinary,
+} from './src/server/bundletoolRunner.ts';
 import {
   deleteDriveFile,
   ensureNestedFolderPath,
@@ -302,14 +306,23 @@ async function startServer() {
 
         const originalAabDrivePath = `DroidHub/Original_AAB/${resolvedAppName}/${analysis.versionName}/${originalFileName}`;
 
-        // Step 4: Generate Universal APK + ABI-targeted Split APKS artifacts
-        const builtArtifacts = generateArtifactsFromAab(req.file.buffer, analysis, resolvedAppName);
+        // Step 4: Compile genuine Android Binary XML + uncompressed resources.arsc + v1/v2/v3 signed APKs using official Google bundletool
+        const bundleOut = await buildApksWithBundletool(req.file.buffer, analysis, resolvedAppName);
+        const builtArtifacts = bundleOut.artifacts;
+        analysis.signingInfo = {
+          ...analysis.signingInfo,
+          signed: true,
+          certificateSha256: bundleOut.distributionCertSha256,
+          schemeSummary: bundleOut.signingSummary,
+        };
 
         // Step 5: Create DroidHub/Generated_APK/<AppName>/<Version>/ and upload every artifact
+        await makeDriveFilePublicReadOnly(req.driveAccessToken, generatedApkRootId);
         const apkVersionFolderId = await ensureNestedFolderPath(req.driveAccessToken, generatedApkRootId, [
           resolvedAppName,
           analysis.versionName,
         ]);
+        await makeDriveFilePublicReadOnly(req.driveAccessToken, apkVersionFolderId);
 
         const generatedSummaries: GeneratedArtifactSummary[] = [];
         for (const artifact of builtArtifacts) {
@@ -345,6 +358,7 @@ async function startServer() {
 
         res.json({
           analysis,
+          bundletoolVersion: bundleOut.bundletoolVersion,
           originalAab: {
             driveFileId: uploadedAab.id,
             drivePath: originalAabDrivePath,
@@ -359,6 +373,97 @@ async function startServer() {
         const msg = error instanceof Error ? error.message : 'AAB processing failed.';
         const status = msg.includes('Only Android App Bundle') || msg.includes('Invalid') || msg.includes('Corrupted') || msg.includes('compiled APK') ? 400 : 500;
         res.status(status).json({ error: msg });
+      }
+    },
+  );
+
+  // Admin: 1-Click Rebuild of an existing release's APKs from its private Original_AAB in Google Drive using Google bundletool
+  app.post(
+    '/api/admin/aab/rebuild-from-drive',
+    createRateLimiter(20, 60_000),
+    requireVerifiedAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        if (!req.driveAccessToken) {
+          res.status(401).json({ error: 'Google Drive access token missing. Sign in with Google Drive access first.' });
+          return;
+        }
+        const originalAabDriveFileId =
+          typeof req.body?.originalAabDriveFileId === 'string' ? req.body.originalAabDriveFileId.trim() : '';
+        const generatedApkRootId =
+          typeof req.body?.generatedApkFolderId === 'string' ? req.body.generatedApkFolderId.trim() : '';
+        const appNameInput = typeof req.body?.appName === 'string' ? req.body.appName.trim() : '';
+        const originalFileName =
+          typeof req.body?.originalFileName === 'string' && req.body.originalFileName.trim()
+            ? req.body.originalFileName.trim()
+            : 'release.aab';
+
+        if (!originalAabDriveFileId || !generatedApkRootId) {
+          res.status(400).json({ error: 'Missing originalAabDriveFileId or generatedApkFolderId.' });
+          return;
+        }
+
+        // 1. Download private original .aab directly from Google Drive
+        const aabBuffer = await fetchDriveFileBuffer(req.driveAccessToken, originalAabDriveFileId);
+        const analysis = analyzeAabBuffer(aabBuffer, originalFileName);
+        const resolvedAppName = appNameInput || analysis.applicationLabel || 'AndroidApp';
+
+        // 2. Compile genuine binary APKs via official Google bundletool + aapt2 + v1/v2/v3 signing
+        const bundleOut = await buildApksWithBundletool(aabBuffer, analysis, resolvedAppName);
+        analysis.signingInfo = {
+          ...analysis.signingInfo,
+          signed: true,
+          certificateSha256: bundleOut.distributionCertSha256,
+          schemeSummary: bundleOut.signingSummary,
+        };
+
+        // 3. Upload compiled APKs to Google Drive Generated_APK/ and make them public read-only
+        await makeDriveFilePublicReadOnly(req.driveAccessToken, generatedApkRootId);
+        const apkVersionFolderId = await ensureNestedFolderPath(req.driveAccessToken, generatedApkRootId, [
+          resolvedAppName,
+          analysis.versionName,
+        ]);
+        await makeDriveFilePublicReadOnly(req.driveAccessToken, apkVersionFolderId);
+
+        const generatedSummaries: GeneratedArtifactSummary[] = [];
+        for (const artifact of bundleOut.artifacts) {
+          const uploadedArtifact = await uploadFileResumable(req.driveAccessToken, {
+            parentFolderId: apkVersionFolderId,
+            fileName: artifact.fileName,
+            mimeType:
+              artifact.artifactType === 'universal_apk'
+                ? 'application/vnd.android.package-archive'
+                : 'application/zip',
+            buffer: artifact.buffer,
+            expectedSha256: artifact.sha256,
+          });
+          await makeDriveFilePublicReadOnly(req.driveAccessToken, uploadedArtifact.id);
+
+          generatedSummaries.push({
+            artifactType: artifact.artifactType,
+            abi: artifact.abi,
+            densities: artifact.densities,
+            languages: artifact.languages,
+            fileName: artifact.fileName,
+            fileSize: artifact.fileSize,
+            sha256: artifact.sha256,
+            localCacheKey: artifact.localCacheKey,
+            splits: artifact.splits,
+            signatureStatus: artifact.signatureStatus,
+            signingCertSha256: artifact.signingCertSha256,
+            driveFileId: uploadedArtifact.id,
+            drivePath: `DroidHub/Generated_APK/${resolvedAppName}/${analysis.versionName}/${artifact.fileName}`,
+          });
+        }
+
+        res.json({
+          analysis,
+          bundletoolVersion: bundleOut.bundletoolVersion,
+          artifacts: generatedSummaries,
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Failed to rebuild APKs with Google bundletool.';
+        res.status(500).json({ error: msg });
       }
     },
   );
@@ -709,9 +814,18 @@ async function startServer() {
           return;
         }
 
-        // Case A: Split extraction from Master or ABI APK Set (`bundletool extract-apks`)
+        // Case A: Official Google bundletool split extraction (`bundletool extract-apks`)
         if (sourceArtifact.artifactType === 'master_apks' || sourceArtifact.artifactType === 'abi_apks') {
-          const extracted = extractApksForDeviceServer({
+          if (!isOfficialBundletoolApks(sourceBuffer)) {
+            res.status(422).json({
+              code: 'NEEDS_BUNDLETOOL_REBUILD',
+              error:
+                'This release was built before DroidHub enabled Google bundletool + aapt2 binary compilation, so Android cannot parse its legacy proto XML. Open Admin Console → Applications and click "Rebuild with bundletool" (1 click using the original .aab in Google Drive).',
+            });
+            return;
+          }
+
+          const extracted = await extractApksWithBundletool({
             sourceBuffer,
             expectedSourceSha256: sourceArtifact.sha256,
             expectedPackageName: packageName,
@@ -757,7 +871,7 @@ async function startServer() {
           return;
         }
 
-        // Case B: Pure-Java standalone single APK (no native splits exist)
+        // Case B: Pure-Java standalone single APK (compiled by bundletool --mode=universal)
         if (device.apiLevel < sourceArtifact.minSdkVersion) {
           res.status(409).json({
             error: `Device incompatible: requires API ${sourceArtifact.minSdkVersion}+, device reports API ${device.apiLevel}.`,
@@ -767,6 +881,17 @@ async function startServer() {
         const computedSha = crypto.createHash('sha256').update(sourceBuffer).digest('hex');
         if (computedSha.toLowerCase() !== sourceArtifact.sha256.toLowerCase()) {
           res.status(409).json({ error: 'Standalone APK failed SHA-256 verification.' });
+          return;
+        }
+
+        // Enforce strict Android binary compilation check (AXML + uncompressed binary ARSC + v1/v2/v3 signing)
+        const binCheck = verifyCompiledApkBinary(sourceBuffer);
+        if (!binCheck.ok) {
+          res.status(422).json({
+            code: 'NEEDS_BUNDLETOOL_REBUILD',
+            error:
+              'This legacy APK was built before DroidHub enabled Google bundletool + aapt2 binary compilation (Android would show "There was a problem parsing the package"). Open Admin Console → Applications and click "Rebuild with bundletool" to recompile it from the saved .aab in Google Drive.',
+          });
           return;
         }
 
@@ -795,7 +920,7 @@ async function startServer() {
           packageName,
           versionCode: sourceArtifact.versionCode,
           details: [
-            `Standalone APK verified (${sourceBuffer.length} bytes, SHA-256 ${computedSha.slice(0, 14)}...).`,
+            `Standalone APK verified by Google bundletool binary check (${sourceBuffer.length} bytes, binary AXML + uncompressed resources.arsc + APK Sig v1/v2/v3).`,
             `Compatible with API ${device.apiLevel} (minSdk ${sourceArtifact.minSdkVersion}).`,
           ],
         };

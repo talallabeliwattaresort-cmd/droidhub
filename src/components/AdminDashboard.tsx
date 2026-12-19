@@ -36,6 +36,7 @@ import {
   type DriveQuotaInfo,
 } from '../lib/driveClient.ts';
 import {
+  auth,
   BOOTSTRAPPED_ADMIN_EMAIL,
   isBootstrappedAdminUser,
 } from '../lib/firebase.ts';
@@ -47,6 +48,7 @@ import {
   ensureDefaultCategories,
   fetchAabUploadsAdmin,
   fetchAllApplicationsAdmin,
+  fetchApplicationDetail,
   fetchArtifactsForApp,
   fetchAuditLogsAdmin,
   fetchCategories,
@@ -54,17 +56,20 @@ import {
   fetchDriveFilesAdmin,
   fetchDriveSettings,
   fetchPublicAnalyticsAdmin,
+  replaceLatestArtifactsWithBundletoolRebuild,
   saveDriveSettings,
   updateApplicationMetadata,
   updateDriveFileSyncStatus,
 } from '../lib/firestoreStore.ts';
 import {
   formatBytes,
+  type AabAnalysisResult,
   type AabUploadJobDoc,
   type ApplicationDoc,
   type AuditLogDoc,
   type CategoryDoc,
   type DownloadLogDoc,
+  type GeneratedArtifactSummary,
   type GoogleDriveFileDoc,
   type PlatformSettingsDoc,
   type PublicAnalyticsEventDoc,
@@ -161,6 +166,7 @@ export function AdminDashboard({
     action: () => Promise<void>;
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const [rebuildingAppId, setRebuildingAppId] = useState<string | null>(null);
   const autoPublicSyncDoneRef = useRef<string>('');
 
   const isAdmin = isBootstrappedAdminUser(user);
@@ -438,6 +444,94 @@ export function AdminDashboard({
     }
   };
 
+  const handleRebuildAppWithBundletool = async (appItem: ApplicationDoc) => {
+    if (!driveAccessToken || !driveSettings?.generatedApkFolderId) {
+      setDriveError('Connect Google Drive storage before rebuilding APKs.');
+      return;
+    }
+    setRebuildingAppId(appItem.id);
+    setDriveError(null);
+    setDriveBanner(`Recompiling "${appItem.name}" from Google Drive Original_AAB using official Google bundletool + aapt2...`);
+
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) {
+        throw new Error('Admin authentication session expired. Please sign in again.');
+      }
+
+      // Find the original .aab Drive file ID for this app's latest version
+      const detail = await fetchApplicationDetail(appItem.id, true);
+      const latestVer =
+        detail.versions.find((v) => v.id === appItem.latestVersionId) ||
+        detail.versions[0] ||
+        null;
+      const driveAabRecord = driveFiles.find(
+        (f) => f.appId === appItem.id && f.fileRole === 'original_aab' && f.driveFileId,
+      );
+      const originalAabDriveFileId =
+        latestVer?.originalAabDriveFileId || driveAabRecord?.driveFileId || '';
+      const originalFileName =
+        driveAabRecord?.fileName || `${appItem.slug || appItem.name}-${appItem.latestVersionName}.aab`;
+
+      if (!originalAabDriveFileId) {
+        throw new Error(
+          `No Original_AAB file ID found in Firestore for "${appItem.name}". Re-upload its .aab file in AAB Uploads.`,
+        );
+      }
+
+      const res = await fetch('/api/admin/aab/rebuild-from-drive', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+          'X-Drive-Access-Token': driveAccessToken,
+        },
+        body: JSON.stringify({
+          originalAabDriveFileId,
+          originalFileName,
+          generatedApkFolderId: driveSettings.generatedApkFolderId,
+          appName: appItem.name,
+        }),
+      });
+
+      const payload = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        analysis?: AabAnalysisResult;
+        artifacts?: GeneratedArtifactSummary[];
+        bundletoolVersion?: string;
+      };
+      if (!res.ok || !payload.analysis || !Array.isArray(payload.artifacts)) {
+        throw new Error(payload.error || `Google bundletool rebuild failed (HTTP ${res.status}).`);
+      }
+
+      await replaceLatestArtifactsWithBundletoolRebuild({
+        app: appItem,
+        analysis: payload.analysis,
+        artifacts: payload.artifacts,
+      });
+
+      await Promise.all([loadAdminWorkspace(), onCatalogUpdated()]);
+      setDriveBanner(
+        `Rebuilt "${appItem.name}" v${payload.analysis.versionName} with Google bundletool ${payload.bundletoolVersion || '1.18.3'} + aapt2 (binary AXML, uncompressed resources.arsc & APK Sig v1/v2/v3 verified). Ready to install on Android!`,
+      );
+    } catch (err) {
+      setDriveBanner(null);
+      setDriveError(err instanceof Error ? err.message : 'Failed to rebuild APKs with Google bundletool.');
+    } finally {
+      setRebuildingAppId(null);
+    }
+  };
+
+  const legacyAppsNeedingRebuild = apps.filter(
+    (a) => !(a.signingSummary || '').toLowerCase().includes('bundletool'),
+  );
+
+  const handleRebuildAllLegacyApps = async () => {
+    for (const appItem of legacyAppsNeedingRebuild) {
+      await handleRebuildAppWithBundletool(appItem);
+    }
+  };
+
   const executeConfirmedAction = async () => {
     if (!confirmState) return;
     setConfirmBusy(true);
@@ -707,6 +801,30 @@ export function AdminDashboard({
               <span>{driveBanner}</span>
             </div>
           )}
+          {legacyAppsNeedingRebuild.length > 0 && driveSettings && (
+            <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 max-w-3xl">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold">
+                    {legacyAppsNeedingRebuild.length} existing app(s) need Google bundletool binary compilation
+                  </div>
+                  <p className="mt-0.5 opacity-90">
+                    Apps uploaded before DroidHub&apos;s Google bundletool + aapt2 compiler was enabled cannot be parsed by Android PackageInstaller. Click once to automatically recompile them from their original <code className="font-mono">.aab</code> in Google Drive.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(rebuildingAppId)}
+                onClick={() => void handleRebuildAllLegacyApps()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-full bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${rebuildingAppId ? 'animate-spin' : ''}`} />
+                {rebuildingAppId ? 'Rebuilding with bundletool...' : 'Rebuild with Google bundletool'}
+              </button>
+            </div>
+          )}
 
           {/* 1. DASHBOARD OVERVIEW */}
           {section === 'dashboard' && (
@@ -933,6 +1051,16 @@ export function AdminDashboard({
                             </td>
                             <td className="py-3 px-4">
                               <div className="flex items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  disabled={Boolean(rebuildingAppId)}
+                                  onClick={() => void handleRebuildAppWithBundletool(a)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-[11px] font-medium disabled:opacity-50 cursor-pointer"
+                                  title="Recompile APKs from Original_AAB in Google Drive using official Google bundletool + aapt2"
+                                >
+                                  <RefreshCw className={`w-3.5 h-3.5 ${rebuildingAppId === a.id ? 'animate-spin' : ''}`} />
+                                  {rebuildingAppId === a.id ? 'Rebuilding...' : 'Rebuild APKs'}
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => void handleTogglePublish(a)}

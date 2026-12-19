@@ -638,6 +638,116 @@ export async function deleteApplicationRecord(appId: string, appName: string): P
 }
 
 /**
+ * Replaces an existing application's latest-version APK artifacts in Firestore
+ * after recompiling the original .aab with official Google bundletool + aapt2.
+ */
+export async function replaceLatestArtifactsWithBundletoolRebuild(params: {
+  app: ApplicationDoc;
+  analysis: AabAnalysisResult;
+  artifacts: GeneratedArtifactSummary[];
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Admin authentication required.');
+
+  const { app, analysis, artifacts } = params;
+  const path = `applications/${app.id}/artifacts`;
+  try {
+    const existingArtifactsSnap = await getDocs(
+      query(collection(db, 'applications', app.id, 'artifacts'), limit(100)),
+    );
+    const existingChunksSnap = await getDocs(
+      query(collection(db, 'applications', app.id, 'artifact_chunks'), limit(100)),
+    );
+
+    const versionId = app.latestVersionId || makeUniqueId(`v${analysis.versionCode}`);
+    const safeVersionName = (analysis.versionName || app.latestVersionName || '1.0.0').slice(0, 64);
+    const safeVersionCode = Math.max(1, Number(analysis.versionCode || app.latestVersionCode || 1));
+    const safeMinSdk = Math.min(60, Math.max(1, Number(analysis.minSdkVersion || app.minSdkVersion || 21)));
+    const safeTargetSdk = Math.min(60, Math.max(1, Number(analysis.targetSdkVersion || app.targetSdkVersion || 35)));
+    const primarySize =
+      artifacts.find((a) => a.artifactType === 'universal_apk')?.fileSize ||
+      artifacts[0]?.fileSize ||
+      app.latestFileSize;
+
+    const batch = writeBatch(db);
+
+    // Remove legacy artifacts for this versionCode (and legacy chunks so old proto-XML mirrors are purged)
+    existingArtifactsSnap.forEach((d) => {
+      const data = d.data() as { versionCode?: number };
+      if (!data.versionCode || Number(data.versionCode) === safeVersionCode || Number(data.versionCode) === app.latestVersionCode) {
+        batch.delete(d.ref);
+      }
+    });
+    existingChunksSnap.forEach((d) => batch.delete(d.ref));
+
+    // Write freshly compiled Google bundletool artifacts
+    for (const art of artifacts) {
+      const artifactId = makeUniqueId(`art_${art.abi}`);
+      const artSha256 = (art.sha256 || '').toLowerCase().slice(0, 64);
+      batch.set(doc(db, 'applications', app.id, 'artifacts', artifactId), {
+        appId: app.id,
+        versionId,
+        versionName: safeVersionName,
+        versionCode: safeVersionCode,
+        artifactType: art.artifactType,
+        abi: art.abi,
+        densities: art.densities.slice(0, 10),
+        languages: art.languages.slice(0, 40),
+        minSdkVersion: safeMinSdk,
+        targetSdkVersion: safeTargetSdk,
+        fileName: (art.fileName || 'package.apks').slice(0, 180),
+        fileSize: Math.max(0, art.fileSize || 0),
+        sha256: artSha256,
+        driveFileId: (art.driveFileId || '').slice(0, 128),
+        drivePath: (art.drivePath || '').slice(0, 300),
+        localCacheKey: (art.localCacheKey || '').slice(0, 128),
+        splits: art.splits.slice(0, 60),
+        signatureStatus: (art.signatureStatus || '').slice(0, 180),
+        signingCertSha256: (art.signingCertSha256 || analysis.signingInfo.certificateSha256 || '').slice(0, 64),
+        hasPublicMirror: false,
+        publicChunkCount: 0,
+        createdByUid: user.uid,
+        createdAt: serverTimestamp(),
+      });
+
+      const artDriveDocId = makeUniqueId('gdf_apk');
+      batch.set(doc(db, 'google_drive_files', artDriveDocId), {
+        driveFileId: (art.driveFileId || 'local').slice(0, 128),
+        fileName: (art.fileName || 'package.apks').slice(0, 180),
+        drivePath: (art.drivePath || '/DroidHub/Generated_APK').slice(0, 300),
+        fileRole: 'generated_apk',
+        appId: app.id,
+        appName: app.name.slice(0, 120),
+        versionName: safeVersionName,
+        fileSize: Math.max(0, art.fileSize || 0),
+        sha256: artSha256,
+        syncStatus: 'synced',
+        lastVerifiedAt: serverTimestamp(),
+        createdByUid: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    batch.update(doc(db, 'applications', app.id), {
+      latestFileSize: Math.max(0, primarySize),
+      signingSummary: (analysis.signingInfo.schemeSummary || 'Compiled by Google bundletool + aapt2').slice(0, 240),
+      signingCertSha256: (analysis.signingInfo.certificateSha256 || '').slice(0, 64),
+      updatedAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+    await createAuditLog(
+      'BUNDLETOOL_REBUILD',
+      'application',
+      app.id,
+      `Rebuilt ${app.name} v${safeVersionName} with Google bundletool + aapt2 (${artifacts.length} binary-compiled APKs).`,
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+/**
  * Fetches and SHA-256-verifies a pre-generated public APK set from Firestore artifact_chunks.
  * Requires ZERO authentication or admin login for any published application.
  */
